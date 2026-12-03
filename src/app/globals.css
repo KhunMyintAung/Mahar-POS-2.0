@@ -1,0 +1,213 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --background: #f4f7fb;
+  --foreground: #182235;
+}
+
+.dark {
+  --background: #0a0f18;
+  --foreground: #e6eaf2;
+}
+
+/* Mahar brand, the same navy and gold as the home page and the user manual. */
+@theme {
+  --color-navy-950: #09131f;
+  --color-navy-900: #0e1b2c;
+  --color-navy-800: #182a40;
+  --color-navy-700: #253a56;
+  --color-gold-300: #f8dd85;
+  --color-gold-400: #f3ce5c;
+  --color-gold-500: #c9950b;
+  --color-gold-600: #a67b08;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+/* A phone zooms the whole page in when a box with text under 16px gets the cursor, and the
+   page then looks too big and pushed off the screen. 16px on phones stops that. */
+@media (max-width: 767px) {
+  input, select, textarea { font-size: 16px !important; }
+}
+
+/* The raised digits after a decimal point: all ten from one font of the device, because the
+   web font has only some of them and a mixed set looks uneven. */
+@font-face {
+  font-family: "Raised digits";
+  src: local("Segoe UI"), local("Roboto"), local("Helvetica Neue"), local("Arial");
+  unicode-range: U+B2-B3, U+B9, U+2070, U+2074-2079;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: "Raised digits", var(--font-geist-sans), var(--font-noto-myanmar), "Pyidaungsu", "Myanmar Text", Arial, sans-serif;
+  overflow-x: hidden;
+}
+
+/* Myanmar letters look larger than Latin at the same size, so each size is a step down. They
+   also stack above and below the line, so small text needs more room to stay clear. */
+html[lang="my"] {
+  --text-xs: 0.71875rem;
+  --text-xs--line-height: 1.55;
+  --text-sm: 0.8125rem;
+  --text-sm--line-height: 1.6;
+  --text-base: 0.9375rem;
+  --text-lg: 1.0625rem;
+  --text-xl: 1.1875rem;
+  --text-2xl: 1.375rem;
+}
+
+/* Sale POS: a tapped product pops, and the mobile cart bar bounces, so a cashier sees the
+   item went into the cart even when the cart itself is off screen. */
+@keyframes tile-pop {
+  0% { transform: scale(1); }
+  35% { transform: scale(0.94); }
+  100% { transform: scale(1); }
+}
+@keyframes cart-bump {
+  0% { transform: scale(1); }
+  30% { transform: scale(1.18); }
+  60% { transform: scale(0.96); }
+  100% { transform: scale(1); }
+}
+@keyframes fade-check {
+  0% { opacity: 0; transform: scale(0.6); }
+  25% { opacity: 1; transform: scale(1); }
+  100% { opacity: 0; transform: scale(1); }
+}
+/* A small menu (a row's More list) settles in rather than appearing at once. */
+@keyframes menu-in {
+  0% { opacity: 0; transform: scale(0.96); }
+  100% { opacity: 1; transform: scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-tile-pop, .animate-cart-bump, .animate-fade-check, .animate-menu-in { animation: none !important; }
+}
+.animate-tile-pop { animation: tile-pop 0.35s ease-out; }
+.animate-cart-bump { animation: cart-bump 0.45s ease-out; }
+.animate-fade-check { animation: fade-check 0.7s ease-out forwards; }
+.animate-menu-in { animation: menu-in 0.12s ease-out; }
+
+@media print {
+  .no-print { display: none !important; }
+  body { background: white; }
+
+  /* Printing a sale slip prints the slip and nothing else.
+     Keyed off the slip simply being in the document, not off a class switched on for the
+     duration of the print. A phone renders the page for the printer only after a printer
+     has been chosen, so anything switched on for "the print" was a race against how long
+     someone takes to tap — and it lost, printing the app screen instead.
+     The slip is portalled to be a direct child of <body>, so hiding its siblings leaves it
+     alone. Nothing is positioned: earlier attempts moved it out of flow with absolute and
+     then fixed, and a fixed box is laid out against a single page box — with an
+     auto-height sheet that clipped the slip after the header, so a basket of items printed
+     a shop name and nothing else. In normal flow the content sizes the page itself and a
+     long basket runs on. */
+  body:has(#sale-receipt) > *:not(#sale-receipt) { display: none !important; }
+  #sale-receipt { display: block !important; }
+  /* The repair voucher prints the same way. */
+  body:has(#repair-voucher) > *:not(#repair-voucher) { display: none !important; }
+  #repair-voucher { display: block !important; }
+
+  /* The same isolation for browsers without :has() (older Android Chrome and WebView),
+     which otherwise printed the whole screen, dialog buttons and all, around the slip.
+     The class is set for as long as a slip is mounted, not for the moment of printing,
+     so there is no race with the phone's print sheet. */
+  body.has-print-slip > *:not(#repair-voucher):not(#sale-receipt) { display: none !important; }
+
+  /* A till roll is a continuous strip; margins push the slip onto a second one. */
+  @page { margin: 0; }
+
+  /* No named page, and no size.
+     There was a `@page receipt { size: 58mm auto }` here with `page: receipt` on the slip,
+     meant to make the sheet the width of the roll. Chrome drops `size` when the second
+     value is `auto` — checked by parsing it and reading the rule back, which returns
+     `@page receipt { margin: 0px }` with the size gone, while `58mm 200mm` survives. So
+     the slip was being assigned to a named page carrying nothing, and what came out was
+     two blank sheets: no fonts, no text operators, nothing.
+     Fixing the size is not worth it either. A fixed height would feed that much paper on
+     every print, and the printers this was for are Bluetooth roll printers that a browser
+     cannot drive at all — those go through RawBT. What is left is what actually works:
+     hide everything else, print the slip, let the dialog pick the paper. */
+}
+
+/* Lists (the shared <Table>) on a phone: each row is a card, no sideways scrolling. The
+   first named column is the card's heading; the other cells sit two to a row, each with its
+   column name (data-label, set by Table) small above the value; the buttons column runs
+   along the foot of the card. Computers keep the table. */
+@media (max-width: 1023.98px) {
+  .rtable thead { display: none; }
+  .rtable, .rtable tbody { display: block; width: 100%; }
+  .rtable tbody { background: transparent; }
+  .rtable tbody > tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    column-gap: 0.75rem;
+    row-gap: 0.35rem;
+    margin: 0 0 0.5rem;
+    padding: 0.6rem 0.75rem;
+    border: 1px solid var(--color-gray-200);
+    border-radius: 0.75rem;
+    background: #fff;
+  }
+  .dark .rtable tbody > tr { border-color: var(--color-gray-800); background: var(--color-gray-900); }
+  .rtable tbody > tr > td {
+    display: block;
+    padding: 0 !important;
+    max-width: none !important;
+    width: auto !important;
+    text-align: left !important;
+    overflow-wrap: anywhere;
+  }
+  .rtable tbody > tr > td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 0.7rem;
+    line-height: 1.2;
+    color: var(--color-gray-500);
+  }
+  .rtable tbody > tr > td[data-heading] { grid-column: 1 / -1; font-size: 0.95rem; font-weight: 600; }
+  /* A cell with no column name (a tick box) and an empty cell. */
+  .rtable tbody > tr > td:not([data-label]):not([data-heading]) { grid-column: 1 / -1; }
+  .rtable tbody > tr > td:empty { display: none; }
+  /* Buttons: one row along the foot, from the left. */
+  .rtable.has-actions tbody > tr > td:last-child {
+    grid-column: 1 / -1;
+    margin-top: 0.15rem;
+    padding-top: 0.5rem !important;
+    border-top: 1px dashed var(--color-gray-200);
+  }
+  .dark .rtable.has-actions tbody > tr > td:last-child { border-color: var(--color-gray-800); }
+  .rtable.has-actions tbody > tr > td:last-child > div { justify-content: flex-start; flex-wrap: wrap; }
+  .rtable-wrap { border: 0 !important; overflow: visible !important; }
+}
+
+/* Row buttons (Voucher, Edit, Mark as paid…) never break a word over two lines: their text
+   stays on one line, and where room is short the type gets smaller instead. */
+.rtable.has-actions tbody > tr > td:last-child :is(button, a) { white-space: nowrap; }
+.rtable.has-actions tbody > tr > td:last-child > div { gap: 0.25rem; }
+@media (max-width: 1279.98px) {
+  .rtable.has-actions tbody > tr > td:last-child :is(button, a) { font-size: 0.75rem; padding-inline: 0.5rem; min-height: 2rem; }
+}
+
+/* Lists on a computer: slimmer rows, so more of them fit on the screen. Only the space above
+   and below each cell; a page's own side padding (an indented variant) is kept. */
+@media (min-width: 1024px) {
+  .rtable tbody > tr > td { padding-top: 0.4rem; padding-bottom: 0.4rem; }
+  .rtable.has-actions tbody > tr > td:last-child :is(button, a) { min-height: 1.875rem; padding-top: 0; padding-bottom: 0; }
+}
+
+/* A table kept as rows and columns on a phone (Table grid): cell lines like a spreadsheet. */
+.grid-table th, .grid-table td { border-right: 1px solid var(--color-gray-200); }
+.grid-table th:last-child, .grid-table td:last-child { border-right: 0; }
+.dark .grid-table th, .dark .grid-table td { border-color: var(--color-gray-800); }
+.grid-table tbody > tr:nth-child(even) { background: color-mix(in srgb, var(--color-gray-100) 55%, transparent); }
+.dark .grid-table tbody > tr:nth-child(even) { background: color-mix(in srgb, var(--color-gray-800) 35%, transparent); }

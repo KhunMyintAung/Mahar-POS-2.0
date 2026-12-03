@@ -1,0 +1,714 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Minus, Plus, Search, Trash2, X } from "lucide-react";
+import { api } from "@/lib/client";
+import { fmtMoney, fmtDateTime } from "@/lib/format";
+import { Button, Card, Input, Select, Modal, Spinner, Badge, Table, Empty, cn, useToast } from "@/components/ui";
+import { Paginated } from "@/components/Pager";
+import { useAuth, useCurrency } from "@/components/AppShell";
+import { useNewModal } from "@/lib/useNewModal";
+import { duplicateImei, splitImeis } from "@/lib/imeiInput";
+import { PageHeader } from "@/components/PageHeader";
+import { NewSupplierModal, SupplierList, type Supplier, type SupplierTotals } from "@/components/SupplierList";
+import { DayPicker, todayDate } from "@/components/DayPicker";
+import { PurchaseVoucherDialog } from "@/components/PurchaseVoucher";
+import { ContactCsvTools } from "@/components/ContactCsv";
+import { NewTradeInModal, TradeInList } from "@/components/TradeIn";
+import { QuickItemModal } from "@/components/QuickItemModal";
+import { matchesWords } from "@/lib/searchWords";
+
+
+interface Purchase {
+  id: string; txnNo: string; date: string; total: string; paidAmount: string;
+  paymentStatus: string; status: string; supplierId?: string | null; supplierName?: string; createdAt: string;
+  /** A second-hand phone bought from a customer. */
+  tradeIn?: boolean;
+  /** The expense it was recorded as, if any: goods to sell or repair parts. */
+  expenseLine?: "SALE" | "SERVICE" | null;
+  /** Its own expense record exists (from "Add to expense"), so it can be voided. */
+  expenseVoidable?: boolean;
+  /** What it was bought for; on credit, its expense goes in on that side as the supplier is paid. */
+  line?: "SALE" | "SERVICE" | null;
+  lines: { id: string; quantity: number; unitCost: string; item: { name: string } }[];
+}
+interface Item { id: string; name: string; sku: string; barcode?: string | null; costPrice: string; trackSerial?: boolean; trackStock?: boolean; model?: string | null }
+interface Wallet { id: string; name: string; currency: string; currentBalance: string }
+/** imeiText: for an IMEI-tracked phone, the IMEIs as typed or scanned; the quantity follows it. */
+/** foc: given free by the supplier with the order — stock comes in at no cost. */
+/** expiresAt: the best-before printed on this delivery (a mini mart); it becomes the item's. */
+interface Line { itemId: string; quantity: number; unitPrice: string; imeiText?: string; foc?: boolean; paidPrice?: string; expiresAt?: string }
+type PayMode = "full" | "none" | "part";
+/** What the purchase is for: goods to sell (Daily Sale Expense) or repair parts (Daily Service Expense). */
+type ExpenseLine = "SALE" | "SERVICE";
+
+const blankForm = { supplierId: "", discount: "", partPaid: "", walletId: "", dueDate: "" };
+const num = (v: string) => parseFloat(v.replace(/,/g, "")) || 0;
+
+export default function PurchasesPage() {
+  const cur = useCurrency();
+  const [purchases, setPurchases] = useState<Purchase[] | null>(null);
+  // The purchase whose voucher is open.
+  const [voucherFor, setVoucherFor] = useState<string | null>(null);
+  const [items, setItems] = useState<Item[]>([]);
+  const [wallets, setWallets] = useState<Wallet[]>([]);
+  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [showNew, setShowNew] = useNewModal();
+  const [cancelTarget, setCancelTarget] = useState<Purchase | null>(null);
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const { push } = useToast();
+  const { hasPerm, defaultBranchId, phoneShop, featureEnabled } = useAuth();
+  // Suppliers live here, beside what was bought from them: a tab of their own, a supplier's
+  // purchases one tap away, and a new supplier added from the purchase form itself.
+  const canSuppliers = featureEnabled("suppliers") && hasPerm("customer.view");
+  const [tab, setTab] = useState<"purchases" | "suppliers" | "tradein">("purchases");
+  // Trade-in: second-hand phones bought from customers, checked (QC) before they are sold.
+  const [showTradeIn, setShowTradeIn] = useState(false);
+  const [tradeInKey, setTradeInKey] = useState(0);
+  // The supplier whose purchases are shown (by id, so a link with ?supplier= works before the
+  // supplier list has loaded).
+  const [supplierFilterId, setSupplierFilterId] = useState("");
+  const [newSupplier, setNewSupplier] = useState(false);
+  // The day shown (today to start with), or every day. Suppliers' totals follow it too.
+  const [day, setDay] = useState(todayDate);
+  const [allDates, setAllDates] = useState(false);
+  const inPeriod = (date: string) => allDates || date === day;
+  // The Suppliers tab has no day picker, so it always shows everything bought from each
+  // supplier (a day's totals there read as 0 for anyone not dealt with today).
+  const supplierAllTime = allDates || tab === "suppliers";
+  // Expense entries paid to a supplier (Income & Expense), added into that supplier's total.
+  const canExpenses = hasPerm("income_expense.view");
+  const [supplierExpense, setSupplierExpense] = useState<Map<string, bigint>>(new Map());
+
+  const [lines, setLines] = useState<Line[]>([]);
+  const [form, setForm] = useState(blankForm);
+  const [payMode, setPayMode] = useState<PayMode>("full");
+  const [forLine, setForLine] = useState<ExpenseLine | "">("");
+  const [query, setQuery] = useState("");
+  // A part on the supplier's slip that is not in Items yet: made here, then put on the list.
+  const [quickItem, setQuickItem] = useState<string | null>(null);
+  const canMakeItems = hasPerm("item.manage");
+
+  const load = useCallback(() => {
+    api<{ purchases: Purchase[] }>("/api/v1/purchases?pageSize=1000")
+      .then((d) => setPurchases(d.purchases))
+      .catch((e) => push(e.message, "error"));
+    api<{ items: Item[] }>("/api/v1/items?pageSize=1000&active=1").then((d) => setItems(d.items.filter((it) => it.trackStock !== false))).catch(() => {});
+    api<Wallet[]>("/api/v1/wallets").then(setWallets).catch(() => {});
+    api<{ contacts: Supplier[] }>("/api/v1/customers?type=SUPPLIER&pageSize=200")
+      .then((d) => setSuppliers(d.contacts)).catch(() => {});
+  }, [push]);
+  useEffect(load, [load]);
+
+  // ?tab=suppliers (the old Suppliers page lands here), ?supplier=<id> (a supplier's purchases),
+  // and ?newSupplier=1. Read once from the URL, like useNewModal, so the page stays static.
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get("tab") === "suppliers") setTab("suppliers");
+      if (sp.get("tab") === "tradein") setTab("tradein");
+      if (sp.get("newSupplier") === "1") setNewSupplier(true);
+      // A supplier's purchases opened from elsewhere: all of them, not just today's.
+      if (sp.get("supplier")) setAllDates(true);
+      setSupplierFilterId(sp.get("supplier") ?? "");
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, []);
+  const supplierFilter = suppliers.find((x) => x.id === supplierFilterId) ?? null;
+
+  useEffect(() => {
+    if (!canExpenses) return;
+    let live = true;
+    api<{ suppliers: { supplierId: string; total: string }[] }>(`/api/v1/income-expense/suppliers?${supplierAllTime ? "all=1" : `date=${day}`}`)
+      .then((d) => { if (live) setSupplierExpense(new Map(d.suppliers.map((r) => [r.supplierId, BigInt(r.total)]))); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [canExpenses, day, supplierAllTime]);
+
+  const supplierTotals = useMemo(() => {
+    const m = new Map<string, SupplierTotals>();
+    const blank = { count: 0, total: 0n, unpaid: 0n, expense: 0n };
+    for (const p of purchases ?? []) {
+      if (!p.supplierId || p.status === "CANCELLED" || !(supplierAllTime || p.date === day)) continue;
+      const t = m.get(p.supplierId) ?? blank;
+      const total = BigInt(p.total);
+      const left = total - BigInt(p.paidAmount);
+      m.set(p.supplierId, { ...t, count: t.count + 1, total: t.total + total, unpaid: t.unpaid + (left > 0n ? left : 0n) });
+    }
+    for (const [id, expense] of supplierExpense) m.set(id, { ...(m.get(id) ?? blank), expense });
+    return m;
+  }, [purchases, supplierExpense, day, supplierAllTime]);
+  const shownPurchases = (purchases ?? []).filter((p) => inPeriod(p.date) && (!supplierFilterId || p.supplierId === supplierFilterId));
+
+  const mmkWallets = wallets.filter((w) => w.currency === cur);
+  // The first cash wallet is picked until the user chooses another, also when the form opens from ?new=1.
+  const walletId = form.walletId || mmkWallets[0]?.id || "";
+  const itemById = useMemo(() => new Map(items.map((it) => [it.id, it])), [items]);
+
+  const matches = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    return items
+      .filter((it) => matchesWords(q, it.name, it.sku) || (it.barcode ?? "").toLowerCase() === q)
+      .slice(0, 8);
+  }, [items, query]);
+
+  const subtotal = lines.reduce((a, l) => a + l.quantity * num(l.unitPrice), 0);
+  const total = Math.max(0, subtotal - num(form.discount));
+  const paid = payMode === "full" ? total : payMode === "none" ? 0 : Math.min(num(form.partPaid), total);
+  const unpaid = total - paid;
+
+  function openNew(supplier?: Supplier) {
+    setLines([]); setForm({ ...blankForm, supplierId: supplier?.id ?? "" }); setPayMode("full"); setForLine(""); setQuery("");
+    setShowNew(true);
+  }
+
+  /** Picking an item already on the list adds one more instead of a second row. */
+  function addItem(it: Item) {
+    setLines((prev) => prev.some((l) => l.itemId === it.id)
+      // A tracked phone is counted from its IMEIs, so picking it again just keeps its row.
+      ? prev.map((l) => l.itemId === it.id && !it.trackSerial ? { ...l, quantity: l.quantity + 1 } : l)
+      : [...prev, {
+          itemId: it.id, quantity: it.trackSerial ? 0 : 1,
+          unitPrice: (Number(BigInt(it.costPrice)) / 100).toString(),
+          ...(it.trackSerial ? { imeiText: "" } : {}),
+        }]);
+    setQuery("");
+  }
+
+  function setImeis(i: number, text: string) {
+    setLine(i, { imeiText: text, quantity: splitImeis(text).length });
+  }
+
+  function setLine(i: number, patch: Partial<Line>) {
+    setLines((prev) => prev.map((l, j) => j === i ? { ...l, ...patch } : l));
+  }
+
+  const imeiProblem = lines.map((l) => {
+    if (l.imeiText === undefined) return "";
+    const list = splitImeis(l.imeiText);
+    if (list.length === 0) return `Enter the IMEIs of ${itemById.get(l.itemId)?.name ?? "the phones"}`;
+    const dup = duplicateImei(list);
+    return dup ? `IMEI ${dup} is entered twice` : "";
+  }).find(Boolean);
+  const problem =
+    lines.length === 0 ? "Add at least one item"
+    : imeiProblem ? imeiProblem
+    : lines.some((l) => !l.foc && !num(l.unitPrice)) ? "Enter a cost for every item, or tick FOC"
+    : paid > 0 && !walletId ? "Choose the wallet you paid from"
+    : unpaid > 0 && !form.supplierId ? "Choose a supplier for the unpaid amount"
+    : !forLine ? "Choose Sale or Service"
+    : "";
+
+  // Purchases whose full item list is opened in the table.
+  const [openLines, setOpenLines] = useState<Set<string>>(new Set());
+
+  async function addPurchaseExpense(ask: { id: string; total: string; line: ExpenseLine }, auto = false) {
+    try {
+      await api(`/api/v1/purchases/${ask.id}/expense`, { method: "POST", body: { line: ask.line } });
+      push(`${fmtMoney(ask.total)} added to expense${auto ? " (auto)" : ""}`);
+      load();
+    } catch (e) {
+      push(e instanceof Error ? e.message : "Could not add to expense", "error");
+    }
+  }
+
+  // "Add to expense" pressed by mistake: void that expense record (no money moves).
+  const [voidExpense, setVoidExpense] = useState<Purchase | null>(null);
+  const [voidReason, setVoidReason] = useState("");
+  async function confirmVoidExpense() {
+    if (!voidExpense) return;
+    setBusy(true);
+    try {
+      await api(`/api/v1/purchases/${voidExpense.id}/expense/void`, { method: "POST", body: { reason: voidReason } });
+      push(`${voidExpense.txnNo} taken out of expense`);
+      setVoidExpense(null); setVoidReason("");
+      load();
+    } catch (e) {
+      push(e instanceof Error ? e.message : "Failed", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function create() {
+    setBusy(true);
+    try {
+      const saved = await api<{ id: string; txnNo: string; total: string }>("/api/v1/purchases", {
+        method: "POST",
+        body: {
+          branchId: defaultBranchId,
+          supplierId: form.supplierId || undefined,
+          lines: lines.map((l) => ({
+            itemId: l.itemId, quantity: l.quantity, unitPrice: l.foc ? "0" : l.unitPrice,
+            ...(l.imeiText === undefined ? {} : { imeis: splitImeis(l.imeiText) }),
+            ...(l.expiresAt ? { expiresAt: l.expiresAt } : {}),
+          })),
+          discount: String(num(form.discount)),
+          paidAmount: String(paid),
+          walletId: paid > 0 ? walletId : undefined,
+          dueDate: unpaid > 0 && form.dueDate ? form.dueDate : undefined,
+          line: forLine || undefined,
+        },
+      });
+      push("Purchase recorded — stock updated");
+      // Expense is money paid: only what was paid now. What is owed goes into expense
+      // as the supplier is paid, so a purchase on credit asks nothing here.
+      // A purchase is stock in, so money out: its paid cost always goes into expense. To
+      // add stock without an expense, use Items -> Manual adjustment instead.
+      if (paid > 0) {
+        addPurchaseExpense({ id: saved.id, total: String(Math.round(paid * 100)), line: forLine || "SALE" }, true);
+      }
+      setShowNew(false);
+      load();
+    } catch (e) {
+      push(e instanceof Error ? e.message : "Failed", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancel() {
+    if (!cancelTarget) return;
+    setBusy(true);
+    try {
+      await api(`/api/v1/purchases/${cancelTarget.id}/cancel`, { method: "POST", body: { reason } });
+      push("Purchase cancelled");
+      setCancelTarget(null); setReason("");
+      load();
+    } catch (e) {
+      push(e instanceof Error ? e.message : "Failed", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!purchases) return <Spinner />;
+
+  const pageTabs = [
+    ["purchases", "Purchases"],
+    ...(canSuppliers ? [["suppliers", "Suppliers"]] : []),
+    ...(phoneShop ? [["tradein", "Trade-in"]] : []),
+  ] as ["purchases" | "suppliers" | "tradein", string][];
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-3">
+      <PageHeader
+        title={<>Purchases</>}
+        lead={(canSuppliers || phoneShop) && (
+          <div className="flex shrink-0 gap-1 rounded-lg bg-gray-100 p-0.5 dark:bg-gray-800">
+            {pageTabs.map(([k, label]) => (
+              <button key={k} type="button" onClick={() => setTab(k)} className={cn("rounded-md px-3 py-1 text-sm font-medium", tab === k ? "bg-white shadow dark:bg-gray-700" : "text-gray-500")}>
+                {label}
+                {k === "suppliers" && <span className="ml-1.5 text-xs tabular-nums text-gray-400">{suppliers.length}</span>}
+              </button>
+            ))}
+          </div>
+        )}
+      >
+        <div className="flex flex-wrap gap-1.5">
+          {tab === "suppliers" && <ContactCsvTools type="SUPPLIER" label="Suppliers" onDone={load} />}
+          {tab === "suppliers" && hasPerm("customer.manage") && (
+            <Button variant={hasPerm("purchase.create") ? "secondary" : "primary"} onClick={() => setNewSupplier(true)}><Plus size={16} className="mr-1 inline" />New supplier</Button>
+          )}
+          {phoneShop && tab === "tradein" && hasPerm("purchase.create") && (
+            <Button onClick={() => setShowTradeIn(true)}><Plus size={16} className="mr-1 inline" />Trade-in phone</Button>
+          )}
+          {hasPerm("purchase.create") && tab !== "tradein" && (
+            <Button onClick={() => openNew(tab === "purchases" ? supplierFilter ?? undefined : undefined)}><Plus size={16} className="mr-1 inline" />New purchase</Button>
+          )}
+        </div>
+      </PageHeader>
+
+      {tab === "purchases" && (
+        <div className="flex flex-wrap items-center gap-2">
+          <DayPicker day={day} allDates={allDates} onDay={setDay} onAllDates={setAllDates} />
+        </div>
+      )}
+
+      {tab === "tradein" ? (
+        <TradeInList wallets={wallets} reloadKey={tradeInKey} canAct={hasPerm("purchase.create")} />
+      ) : tab === "suppliers" ? (
+        <SupplierList
+          suppliers={suppliers}
+          totals={supplierTotals}
+          onShowPurchases={(sup) => { setSupplierFilterId(sup.id); setTab("purchases"); }}
+          onNewPurchase={hasPerm("purchase.create") ? (sup) => openNew(sup) : undefined}
+          onAdd={hasPerm("customer.manage") ? () => setNewSupplier(true) : undefined}
+        />
+      ) : (<>
+      {supplierFilter && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="inline-flex items-center gap-1 rounded-full bg-blue-600 py-1 pl-3 pr-1 font-medium text-white">
+            {supplierFilter.name}
+            <button type="button" aria-label="Show all suppliers" onClick={() => setSupplierFilterId("")} className="rounded-full p-0.5 hover:bg-white/20"><X size={14} /></button>
+          </span>
+          {(() => {
+            const t = supplierTotals.get(supplierFilter.id);
+            return t && (
+              <span className="text-gray-500">
+                {`Bought ${fmtMoney(t.total.toString())}`}
+                {t.expense > 0n && ` · ${`Expense ${fmtMoney(t.expense.toString())}`}`}
+                {t.unpaid > 0n && <> · <b className="text-amber-600">{`Unpaid ${fmtMoney(t.unpaid.toString())}`}</b></>}
+              </span>
+            );
+          })()}
+        </div>
+      )}
+
+      {shownPurchases.length === 0 ? (
+        <Card><Empty message={supplierFilter ? "No purchases from this supplier yet" : allDates ? "No purchases yet" : "No purchases on this day"} actionLabel={hasPerm("purchase.create") ? "New purchase" : undefined} onAction={() => openNew(supplierFilter ?? undefined)} /></Card>
+      ) : (
+        <Paginated rows={shownPurchases} resetKey={`${supplierFilterId}|${allDates ? "" : day}`}>{(pageRows) => (
+        <Table headers={["Txn", "Date", "Supplier", "Items", "Total", "Paid", "Status", ""]} rightAlign={[4, 5]}>
+          {pageRows.map((p) => (
+            <tr key={p.id} className={p.status === "CANCELLED" ? "opacity-50" : ""}>
+              <td className="px-3 py-2 text-xs">
+                <button type="button" className="whitespace-nowrap font-medium text-blue-600 hover:underline" onClick={() => setVoucherFor(p.id)}>{p.txnNo}</button>
+                {p.tradeIn && <div className="mt-0.5"><span className="inline-block whitespace-nowrap rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">Trade-in</span></div>}
+              </td>
+              <td className="whitespace-nowrap px-3 py-2 text-xs">{fmtDateTime(p.createdAt)}</td>
+              <td className="px-3 py-2">
+                {p.supplierId && p.supplierName ? (
+                  <button type="button" className="text-left text-blue-600 hover:underline" onClick={() => setSupplierFilterId(p.supplierId!)}>{p.supplierName}</button>
+                ) : (p.supplierName ?? "—")}
+              </td>
+              <td className="max-w-md px-3 py-2 text-xs">
+                {(() => {
+                  const names = p.lines.map((l) => `${l.item.name}×${l.quantity}${BigInt(l.unitCost) === 0n ? " (FOC)" : ""}`);
+                  const open = openLines.has(p.id);
+                  const shown = open ? names : names.slice(0, 2);
+                  return (
+                    <>
+                      <span className={open ? "" : "line-clamp-2"}>{shown.join(", ")}</span>
+                      {names.length > 2 && (
+                        <button type="button" className="ml-1 font-medium text-blue-600"
+                          onClick={() => setOpenLines((s) => { const n = new Set(s); if (n.has(p.id)) n.delete(p.id); else n.add(p.id); return n; })}>
+                          {open ? "less" : `+${names.length - 2} more`}
+                        </button>
+                      )}
+                    </>
+                  );
+                })()}
+              </td>
+              <td className="px-3 py-2 text-right font-medium tabular-nums">{fmtMoney(p.total)}</td>
+              <td className="px-3 py-2 text-right tabular-nums">{fmtMoney(p.paidAmount)}</td>
+              <td className="px-3 py-2"><Badge status={p.status === "CANCELLED" ? "CANCELLED" : p.paymentStatus} /></td>
+              <td className="px-3 py-2">
+                <div className="flex justify-end gap-1">
+                  <Button size="sm" variant="secondary" onClick={() => setVoucherFor(p.id)}>Voucher</Button>
+                  {/* No "Add to expense" here: a paid purchase goes into expense by itself when
+                      it is saved, and pressing it on an older day changed reports already given
+                      (the shop asked for it to be removed). A mistaken one can be voided. */}
+                  {p.expenseVoidable && hasPerm("purchase.cancel") && (
+                    <Button size="sm" variant="ghost" onClick={() => { setVoidReason(""); setVoidExpense(p); }}>Void expense</Button>
+                  )}
+                  {p.status === "COMPLETED" && hasPerm("purchase.cancel") && (
+                    <Button size="sm" variant="ghost" onClick={() => setCancelTarget(p)}>Cancel</Button>
+                  )}
+                </div>
+              </td>
+            </tr>
+          ))}
+        </Table>
+        )}</Paginated>
+      )}
+      </>)}
+
+      <PurchaseVoucherDialog purchaseId={voucherFor} onClose={() => setVoucherFor(null)} />
+
+      {phoneShop && (
+        <NewTradeInModal
+          open={showTradeIn}
+          onClose={() => setShowTradeIn(false)}
+          items={items}
+          wallets={wallets}
+          branchId={defaultBranchId}
+          onItemAdded={(it) => setItems((prev) => [...prev, { ...it, costPrice: it.costPrice ?? "0" }])}
+          onSaved={(saved) => {
+            setShowTradeIn(false);
+            setTab("tradein");
+            setTradeInKey((k) => k + 1);
+            // Paid now: like any purchase, its cost may go into expense (Daily Sale Expense).
+            if (BigInt(saved.paid) > 0n) {
+              addPurchaseExpense({ id: saved.id, total: saved.paid, line: "SALE" }, true);
+            }
+            load();
+          }}
+        />
+      )}
+
+      <Modal open={showNew} onClose={() => setShowNew(false)} title="New purchase" wide>
+        <div className="space-y-4">
+          <div>
+            <Select label="Supplier" value={form.supplierId} onChange={(e) => setForm({ ...form, supplierId: e.target.value })}>
+              <option value="">No supplier</option>
+              {suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </Select>
+            {hasPerm("customer.manage") && (
+              <button type="button" onClick={() => setNewSupplier(true)} className="mt-1 text-xs font-semibold text-blue-600 hover:underline">
+                + New supplier
+              </button>
+            )}
+          </div>
+
+          {/* Type or scan to find an item; picking it puts it on the list straight away. */}
+          <div className="relative">
+            <Search size={16} className="pointer-events-none absolute left-3 top-3.5 text-gray-400" />
+            <input
+              autoFocus
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter" && matches[0]) { e.preventDefault(); addItem(matches[0]); } }}
+              placeholder="Search or scan an item to add"
+              className="min-h-11 w-full rounded-lg border border-gray-300 bg-white pl-9 pr-3 text-sm dark:border-gray-700 dark:bg-gray-800"
+            />
+            {query.trim() && (
+              <div className="absolute z-10 mt-1 max-h-64 w-full overflow-y-auto rounded-lg border border-gray-200 bg-white shadow-lg dark:border-gray-700 dark:bg-gray-900">
+                {matches.length === 0 && <div className="px-3 py-2.5 text-sm text-gray-500">No items found</div>}
+                {canMakeItems && (
+                  <button
+                    type="button"
+                    onClick={() => setQuickItem(query.trim())}
+                    className="flex w-full items-center gap-2 border-b border-gray-100 px-3 py-2.5 text-left text-sm font-medium text-blue-600 hover:bg-blue-50 dark:border-gray-800 dark:hover:bg-gray-800"
+                  >
+                    <Plus size={14} /><span>{"New item"}</span><span className="min-w-0 truncate font-normal text-gray-500">“{query.trim()}”</span>
+                  </button>
+                )}
+                {matches.map((it) => (
+                  <button
+                    key={it.id}
+                    type="button"
+                    onClick={() => addItem(it)}
+                    className="flex w-full items-center justify-between gap-3 px-3 py-2.5 text-left text-sm hover:bg-blue-50 dark:hover:bg-gray-800"
+                  >
+                    <span className="min-w-0 truncate">
+                      <span className="font-medium">{it.name}</span>
+                      <span className="ml-2 text-xs text-gray-400">{it.sku}</span>
+                    </span>
+                    <span className="shrink-0 tabular-nums text-xs text-gray-500">{fmtMoney(it.costPrice)}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {lines.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-gray-300 px-3 py-6 text-center text-sm text-gray-400 dark:border-gray-700">
+              Items you add appear here
+            </div>
+          ) : (
+            <div className="divide-y divide-gray-100 rounded-lg border border-gray-200 dark:divide-gray-800 dark:border-gray-800">
+              {lines.map((l, i) => {
+                const it = itemById.get(l.itemId);
+                return (
+                  <div key={l.itemId} className="flex flex-wrap items-center gap-2 px-3 py-2">
+                    <div className="min-w-0 flex-1 basis-40">
+                      <div className="truncate text-sm font-medium">{it?.name ?? "—"}</div>
+                      <div className="text-xs tabular-nums text-gray-500">{(l.quantity * num(l.unitPrice)).toLocaleString()} MMK</div>
+                    </div>
+                    {l.imeiText !== undefined ? (
+                      <span className="rounded-lg bg-blue-50 px-2.5 py-2 text-sm font-medium tabular-nums text-blue-700 dark:bg-blue-950 dark:text-blue-300">{l.quantity} phone{l.quantity === 1 ? "" : "s"}</span>
+                    ) : (
+                    <div className="flex items-center rounded-lg border border-gray-300 dark:border-gray-700">
+                      <button type="button" className="p-2 text-gray-500 hover:text-gray-900 disabled:opacity-30" disabled={l.quantity <= 1} onClick={() => setLine(i, { quantity: l.quantity - 1 })} aria-label="Less">
+                        <Minus size={14} />
+                      </button>
+                      <input
+                        value={l.quantity}
+                        inputMode="numeric"
+                        onChange={(e) => setLine(i, { quantity: Math.max(1, parseInt(e.target.value) || 1) })}
+                        className="w-12 bg-transparent text-center text-sm tabular-nums outline-none"
+                        aria-label="Qty"
+                      />
+                      <button type="button" className="p-2 text-gray-500 hover:text-gray-900" onClick={() => setLine(i, { quantity: l.quantity + 1 })} aria-label="More">
+                        <Plus size={14} />
+                      </button>
+                    </div>
+                    )}
+                    <span className="text-xs text-gray-400">×</span>
+                    <input
+                      value={l.unitPrice}
+                      disabled={l.foc}
+                      inputMode="decimal"
+                      onChange={(e) => setLine(i, { unitPrice: e.target.value })}
+                      placeholder="Unit cost"
+                      title="Unit cost"
+                      className="w-28 rounded-lg border border-gray-300 bg-white px-2 py-2 text-right text-sm tabular-nums disabled:bg-gray-100 disabled:text-gray-400 dark:border-gray-700 dark:bg-gray-800 dark:disabled:bg-gray-900"
+                    />
+                    {/* Free with the order: the stock comes in, nothing is paid for it. */}
+                    <label className={cn("flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-2 text-xs font-semibold", l.foc ? "border-green-500 bg-green-50 text-green-700 dark:bg-green-950 dark:text-green-300" : "border-gray-300 text-gray-500 dark:border-gray-700")}>
+                      <input
+                        type="checkbox"
+                        className="h-3.5 w-3.5"
+                        checked={Boolean(l.foc)}
+                        onChange={(e) => setLine(i, e.target.checked ? { foc: true, paidPrice: l.unitPrice, unitPrice: "0" } : { foc: false, unitPrice: l.paidPrice || l.unitPrice })}
+                      />
+                      FOC
+                    </label>
+                    {!phoneShop && (
+                      <input
+                        type="date"
+                        value={l.expiresAt ?? ""}
+                        onChange={(e) => setLine(i, { expiresAt: e.target.value })}
+                        title="Expiry date (optional)"
+                        aria-label="Expiry date"
+                        className="w-36 rounded-lg border border-gray-300 bg-white px-2 py-2 text-sm dark:border-gray-700 dark:bg-gray-800"
+                      />
+                    )}
+                    <button type="button" onClick={() => setLines(lines.filter((_, j) => j !== i))} className="p-2 text-gray-400 hover:text-red-500" aria-label="Remove">
+                      <Trash2 size={15} />
+                    </button>
+                    {l.imeiText !== undefined && (
+                      <textarea
+                        value={l.imeiText}
+                        onChange={(e) => setImeis(i, e.target.value)}
+                        rows={Math.min(6, Math.max(2, l.quantity + 1))}
+                        placeholder="Scan or type IMEIs, one per line"
+                        className="w-full basis-full rounded-lg border border-gray-300 bg-white px-2 py-1.5 font-mono text-sm dark:border-gray-700 dark:bg-gray-800"
+                      />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="space-y-3 rounded-lg bg-gray-50 p-3 dark:bg-gray-800/60">
+            <div className="flex items-center justify-between gap-3 text-sm">
+              <span className="text-gray-500">Subtotal</span>
+              <span className="tabular-nums">{subtotal.toLocaleString()}</span>
+            </div>
+            <div className="flex items-center justify-between gap-3 text-sm">
+              <span className="text-gray-500">Discount</span>
+              <input
+                value={form.discount}
+                inputMode="decimal"
+                placeholder="0"
+                onChange={(e) => setForm({ ...form, discount: e.target.value })}
+                className="w-28 rounded-lg border border-gray-300 bg-white px-2 py-1.5 text-right text-sm tabular-nums dark:border-gray-700 dark:bg-gray-800"
+              />
+            </div>
+            <div className="flex items-center justify-between gap-3 border-t border-gray-200 pt-2 dark:border-gray-700">
+              <span className="font-semibold">Total</span>
+              <span className="text-lg font-bold tabular-nums">{total.toLocaleString()} MMK</span>
+            </div>
+
+            {/* What it was bought for: decides which expense it goes into. */}
+            <div className="space-y-1">
+              <p className="text-xs font-medium text-gray-600 dark:text-gray-300">Bought for</p>
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-gray-200 p-1 text-sm dark:bg-gray-900">
+                {([["SALE", "Sale"], ["SERVICE", "Service"]] as const).map(([v, label]) => (
+                  <button
+                    key={v}
+                    type="button"
+                    onClick={() => setForLine(v)}
+                    className={cn("rounded-md px-2 py-2 font-semibold", forLine === v ? "bg-blue-600 text-white shadow" : "text-gray-600 dark:text-gray-400")}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Paid or on credit: the first thing asked about the money. */}
+            <div className="space-y-1">
+              <p className="text-xs font-medium text-gray-600 dark:text-gray-300">Payment</p>
+              <div className="grid grid-cols-3 gap-1 rounded-lg bg-gray-200 p-1 text-sm dark:bg-gray-900">
+                {([["full", "Paid", "bg-emerald-600 text-white"], ["part", "Part paid", "bg-blue-600 text-white"], ["none", "Credit", "bg-amber-600 text-white"]] as const).map(([mode, label, on]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setPayMode(mode)}
+                    className={cn("rounded-md px-2 py-2 font-semibold", payMode === mode ? `${on} shadow` : "text-gray-600 dark:text-gray-400")}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              {payMode === "part" && (
+                <Input label="Paid now" value={form.partPaid} inputMode="decimal" placeholder="0" onChange={(e) => setForm({ ...form, partPaid: e.target.value })} />
+              )}
+              {paid > 0 && (
+                <Select label="Pay from wallet" value={walletId} onChange={(e) => setForm({ ...form, walletId: e.target.value })}>
+                  <option value="">Select…</option>
+                  {mmkWallets.map((w) => (
+                    <option key={w.id} value={w.id}>{w.name} ({fmtMoney(w.currentBalance)})</option>
+                  ))}
+                </Select>
+              )}
+              {unpaid > 0 && (
+                <Input label="Due date (unpaid part)" type="date" value={form.dueDate} onChange={(e) => setForm({ ...form, dueDate: e.target.value })} />
+              )}
+            </div>
+            {unpaid > 0 && (
+              <div className="flex items-center justify-between gap-3 text-sm text-amber-700 dark:text-amber-400">
+                <span>Owed to supplier</span>
+                <span className="font-semibold tabular-nums">{unpaid.toLocaleString()} MMK</span>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center justify-end gap-2">
+            {problem && <span className="mr-auto text-xs text-gray-500">{problem}</span>}
+            <Button variant="secondary" onClick={() => setShowNew(false)}>Cancel</Button>
+            <Button onClick={create} disabled={busy || Boolean(problem)}>
+              {busy ? "Saving…" : "Confirm purchase"}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal open={!!cancelTarget} onClose={() => setCancelTarget(null)} title={`Cancel ${cancelTarget?.txnNo}`}>
+        <div className="space-y-3">
+          <p className="text-sm text-gray-600 dark:text-gray-300">Stock and wallet payment are reversed. Logged in the audit trail.</p>
+          <Input label="Reason (required)" value={reason} onChange={(e) => setReason(e.target.value)} />
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setCancelTarget(null)}>Close</Button>
+            <Button variant="danger" onClick={cancel} disabled={busy || reason.trim().length < 3}>Cancel purchase</Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal open={!!voidExpense} onClose={() => setVoidExpense(null)} title="Void expense">
+        <div className="space-y-3">
+          <p className="text-sm font-medium">{voidExpense?.txnNo}</p>
+          <p className="text-sm text-gray-600 dark:text-gray-300">Only the expense record is taken out. The purchase, its stock and the wallet stay as they are. Logged in the audit trail.</p>
+          <Input label="Reason (required)" value={voidReason} onChange={(e) => setVoidReason(e.target.value)} />
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setVoidExpense(null)}>Close</Button>
+            <Button variant="danger" onClick={confirmVoidExpense} disabled={busy || voidReason.trim().length < 3}>Void expense</Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Last, so it opens over the purchase form when added from there. */}
+      {quickItem !== null && (
+        <QuickItemModal
+          name={quickItem}
+          onClose={() => setQuickItem(null)}
+          onMade={(made) => {
+            setQuickItem(null);
+            const it = { id: made.id, name: made.name, sku: made.sku, costPrice: made.costPrice, trackSerial: made.trackSerial, trackStock: made.trackStock };
+            setItems((prev) => [it, ...prev]);
+            addItem(it);
+          }}
+        />
+      )}
+      <NewSupplierModal
+        open={newSupplier}
+        onClose={() => setNewSupplier(false)}
+        onCreated={(sup) => {
+          setNewSupplier(false);
+          setSuppliers((list) => [...list, sup].sort((a, b) => a.name.localeCompare(b.name)));
+          // Added from the purchase form: that purchase is from them.
+          if (showNew) setForm((f) => ({ ...f, supplierId: sup.id }));
+        }}
+      />
+    </div>
+  );
+}

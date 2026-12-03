@@ -1,0 +1,6 @@
+{
+  "name": "Mahar Mini POS",
+  "description": "Multi-tenant point-of-sale, IMEI inventory, repair jobs, wallets, and business accounting application.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

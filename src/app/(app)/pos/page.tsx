@@ -1,0 +1,1350 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Camera, CheckCircle2, Minus, Plus, Printer, Search, ShieldCheck, Trash2, ShoppingCart } from "lucide-react";
+import { api } from "@/lib/client";
+import { fmtMoney } from "@/lib/format";
+import { categoryChoices, inCategoryChoice } from "@/lib/categoryChoice";
+import { Button, Input, Modal, Select, Spinner, cn, useToast } from "@/components/ui";
+import { useAuth, useCurrency } from "@/components/AppShell";
+import { playBeep, playSuccess } from "@/lib/sound";
+import { SaleReceipt, type ReceiptData } from "@/components/SaleReceipt";
+import { ProductKindIcon } from "@/components/ProductKindIcon";
+import { WarrantyCardDialog, warrantyLines } from "@/components/WarrantyCard";
+import {
+  DEFAULT_WARRANTY, WARRANTY_SETTING, parseWarrantySettings, phoneCondition, warrantyOptionsFor,
+  warrantyUntil, type WarrantyOption, type WarrantySettings,
+} from "@/lib/warranty";
+import { BarcodeScannerModal, scanningSupported } from "@/components/BarcodeScanner";
+import { printSaleReceipt } from "@/lib/slipPrint";
+import { PageHeader } from "@/components/PageHeader";
+import { BrandChip } from "@/components/BrandChip";
+import { RepairHandBack, type HandBackJob } from "@/components/RepairHandBack";
+import { groupByModel, variantLabel, type ModelGroup } from "@/lib/variants";
+import { isNetworkError, useNetMode } from "@/lib/netMode";
+import { enqueueSale } from "@/lib/offlineSales";
+import { posDataUrls } from "@/lib/posData";
+import { businessDateOf } from "@/lib/dates";
+import { NetModeBar } from "@/components/NetModeBar";
+import { matchesWords } from "@/lib/searchWords";
+import { isCoverCategory, isPhoneCategory } from "@/lib/itemCategoryPresets";
+
+interface Item {
+  id: string; name: string; sku: string; barcode?: string;
+  sellingPrice: string; stockLevels: { branchId: string; quantity: number }[];
+  category?: { name: string; parentName?: string | null }; unit?: { name: string };
+  /** One IMEI per unit: picked at the till, one line per phone model. */
+  trackSerial?: boolean;
+  /** False: unlimited quantity. */
+  trackStock?: boolean;
+  /** Variants: items of one model share a tile, and the variant is picked from it. */
+  model?: string | null; variant?: string | null;
+  /** A second-hand phone: its condition and battery health (%). */
+  condition?: string | null; batteryHealth?: number | null;
+}
+/** "Good · Battery 87%", what a buyer of a second-hand phone asks first. */
+const conditionText = (it: { condition?: string | null; batteryHealth?: number | null }) =>
+  [it.condition, it.batteryHealth != null ? `Battery ${it.batteryHealth}%` : ""].filter(Boolean).join(" · ");
+
+/** FOC is offered only on accessories (Accessories / Accessory, any case), sub-categories too:
+ *  an item under Accessories › Case has "Case" as its category and Accessories as the parent. */
+const isAccessory = (item: Item) => /acc?ess?or/i.test(`${item.category?.parentName ?? ""} ${item.category?.name ?? ""}`);
+/** A phone cover / case: sold for a particular phone, so the till asks which (optional, for
+ *  a later "which model sells best" report). Matched by category or the item's own name. */
+const isCover = (item: Item) => isCoverCategory(`${item.category?.parentName ?? ""} ${item.category?.name ?? ""} ${item.name}`);
+
+interface Wallet { id: string; name: string; currency: string; currentBalance: string; logoUrl?: string | null; color?: string | null }
+interface Contact { id: string; name: string; type: string }
+/** warranty is set only for phones marked new or second-hand; null means none was offered. */
+/** imeis: for an IMEI-tracked item, the phones being sold; quantity is their count. */
+/** foc: a free gift with the sale (charger, case, glass…): sold at 0, still leaves stock,
+ *  its cost counts against the sale's profit. listPrice is the price to go back to. */
+/** outside: goods the shop does not stock, fetched from another shop for this sale at its
+ *  best price (cost). Its item is made up here (id "outside:…") and on the server. */
+interface CartLine { item: Item; quantity: number; unitPrice: number; warranty?: WarrantyOption | null; note?: string; imeis?: string[]; foc?: boolean; listPrice?: number; outside?: { cost: number; kind?: OutsideKind } }
+/** offline: kept on this device, to be sent later; txnNo is then the device's own number. */
+interface SaleResult { id: string; txnNo: string; total: string; profit: string; offline?: boolean }
+/** An Online Shop order being rung up: Online Shop → Orders puts it in the draft. */
+interface OnlineOrderRef { id: string; orderNo: string; customerName: string; customerPhone: string }
+interface Draft {
+  savedAt: number;
+  lines: { itemId: string; quantity: number; unitPrice: number; warranty?: WarrantyOption | null; note?: string; imeis?: string[]; foc?: boolean; listPrice?: number; outside?: { name: string; cost: number; kind?: OutsideKind } }[];
+  discount: string;
+  walletId: string;
+  customerId: string;
+  payMode: "full" | "credit" | "partial";
+  partialAmount: string;
+  cashReceived: string;
+  onlineOrder?: OnlineOrderRef | null;
+}
+
+const DRAFT_LIFETIME = 12 * 60 * 60 * 1000;
+
+/** What an outside item is: a new or second-hand phone gets the warranty picker and card,
+ *  like a phone from the shelf; anything else gets neither. */
+type OutsideKind = "" | "NEW" | "SECOND";
+const OUTSIDE_CATEGORY: Record<OutsideKind, string | undefined> = { "": undefined, NEW: "Phone New", SECOND: "Phone Second" };
+
+/** A made-up item for goods fetched from another shop: no stock; a phone category only when it is a phone. */
+function outsideItemOf(name: string, kind: OutsideKind = ""): Item {
+  const category = OUTSIDE_CATEGORY[kind];
+  return {
+    id: `outside:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, name, sku: "", sellingPrice: "0", stockLevels: [],
+    ...(category ? { category: { name: category } } : {}),
+  };
+}
+
+const stockLabel = (left: number) => (left === Infinity ? "Unlimited" : `stock ${left}`);
+
+function readAmount(value: string) {
+  return parseFloat(value.replace(/,/g, "")) || 0;
+}
+
+function cashSuggestions(total: number) {
+  if (total <= 0) return [];
+  const steps = [1000, 5000, 10000, 50000, 100000];
+  return [...new Set([total, ...steps.map((step) => Math.ceil(total / step) * step)])]
+    .filter((amount) => amount >= total)
+    .sort((a, b) => a - b)
+    .slice(0, 4);
+}
+
+export default function PosPage() {
+  const cur = useCurrency();
+  const [items, setItems] = useState<Item[] | null>(null);
+  // Phone models the shop carries, to suggest when a cover is sold "for" a phone.
+  const phoneModels = useMemo(() => {
+    const set = new Set<string>();
+    for (const it of items ?? []) {
+      if (isPhoneCategory(`${it.category?.parentName ?? ""} ${it.category?.name ?? ""}`)) {
+        const m = (it.model || it.name).trim();
+        if (m) set.add(m);
+      }
+    }
+    return [...set].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  }, [items]);
+  // A scanned barcode no item has yet: pick the product it belongs to and it is saved on it.
+  const [newBarcode, setNewBarcode] = useState<string | null>(null);
+  const [barcodeSearch, setBarcodeSearch] = useState("");
+  const [flashId, setFlashId] = useState<string | null>(null);
+  const [bump, setBump] = useState(0);
+  // Every IMEI on the shelf in this branch, by item, for the picker and for scanning.
+  const [shelfImeis, setShelfImeis] = useState<Map<string, string[]>>(new Map());
+  const [imeiInput, setImeiInput] = useState<Record<string, string>>({});
+  const [wallets, setWallets] = useState<Wallet[]>([]);
+  const [customers, setCustomers] = useState<Contact[]>([]);
+  const [q, setQ] = useState("");
+  const [category, setCategory] = useState("ALL");
+  const [cart, setCart] = useState<CartLine[]>([]);
+  const [warrantySettings, setWarrantySettings] = useState<WarrantySettings>(DEFAULT_WARRANTY);
+  const [discount, setDiscount] = useState("0");
+  const [walletId, setWalletId] = useState("");
+  // Part of the payment into a second wallet, e.g. half cash and half KBZPay.
+  const [splitOn, setSplitOn] = useState(false);
+  const [wallet2Id, setWallet2Id] = useState("");
+  const [splitAmount, setSplitAmount] = useState("");
+  const [newCustomer, setNewCustomer] = useState<{ name: string; phone: string } | null>(null);
+  const [customerId, setCustomerId] = useState("");
+  const [payMode, setPayMode] = useState<"full" | "credit" | "partial">("full");
+  const [partialAmount, setPartialAmount] = useState("");
+  const [cashReceived, setCashReceived] = useState("");
+  const [onlineOrder, setOnlineOrder] = useState<OnlineOrderRef | null>(null);
+  // Goods fetched from another shop: the one being added, and how that shop is paid.
+  const [outsideForm, setOutsideForm] = useState<{ name: string; quantity: string; price: string; cost: string; kind: OutsideKind } | null>(null);
+  const [outsideMode, setOutsideMode] = useState<"PAID" | "OWE">("PAID");
+  const [outsideWalletId, setOutsideWalletId] = useState("");
+  const [outsideShop, setOutsideShop] = useState("");
+  // A model tile tapped: its variants, to pick one from.
+  const [picking, setPicking] = useState<ModelGroup<Item> | null>(null);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [lastSale, setLastSale] = useState<SaleResult | null>(null);
+  const [receipt, setReceipt] = useState<ReceiptData | null>(null);
+  const [cardFor, setCardFor] = useState<ReceiptData | null>(null);
+  const [draftReady, setDraftReady] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [scanning, setScanning] = useState(false);
+  // A repair voucher scanned into the till, to hand the phone back.
+  const [handBack, setHandBack] = useState<HandBackJob | null>(null);
+  const [canScan, setCanScan] = useState(false);
+  const { push } = useToast();
+  const { defaultBranchId, me, hasPerm, phoneShop, featureEnabled } = useAuth();
+  const netMode = useNetMode();
+  // The id of the sale being completed; a new one once the cart changes (see checkout).
+  const attemptRef = useRef<string | null>(null);
+  // Phone warranties are a phone shop's: a mini mart offers none, whatever an item is called.
+  const offered = phoneShop ? warrantySettings : { ...warrantySettings, newPhone: [], secondHand: [] };
+  const draftKey = `mahar-pos:pos-draft:${me?.user.id ?? "anonymous"}`;
+
+  const load = useCallback(() => {
+    const urls = posDataUrls(defaultBranchId);
+    api<{ items: Item[] }>(urls.items)
+      .then((data) => setItems(data.items))
+      .catch((error) => push(error.message, "error"));
+    api<{ units: { imei: string; itemId: string }[] }>(urls.serials)
+      .then((data) => {
+        const byItem = new Map<string, string[]>();
+        for (const u of data.units) byItem.set(u.itemId, [...(byItem.get(u.itemId) ?? []), u.imei]);
+        setShelfImeis(byItem);
+      })
+      .catch(() => {});
+    api<Wallet[]>(urls.wallets).then((data) => {
+      setWallets(data);
+      const cash = data.find((wallet) => wallet.currency === cur);
+      if (cash) setWalletId((current) => current || cash.id);
+    }).catch(() => {});
+    api<{ contacts: Contact[] }>(urls.customers)
+      .then((data) => setCustomers(data.contacts)).catch(() => {});
+    api<{ settings: Record<string, unknown> }>(urls.warranty)
+      .then((data) => setWarrantySettings(parseWarrantySettings(data.settings[WARRANTY_SETTING])))
+      .catch(() => {});
+  }, [push, defaultBranchId, cur]);
+
+  useEffect(load, [load]);
+
+  // A changed sale is a different sale: it gets its own id when completed.
+  useEffect(() => { attemptRef.current = null; }, [cart, discount, customerId, walletId, payMode, partialAmount]);
+
+  useEffect(() => {
+    // Asked after mount: there is no window on the server to ask whether it can decode.
+    const timer = window.setTimeout(() => setCanScan(scanningSupported()), 0);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!items || draftReady) return;
+    const timer = window.setTimeout(() => {
+      try {
+        const raw = localStorage.getItem(draftKey);
+        const draft = raw ? JSON.parse(raw) as Draft : null;
+        if (draft && Date.now() - draft.savedAt < DRAFT_LIFETIME) {
+          const byId = new Map(items.map((item) => [item.id, item]));
+          setCart(draft.lines.flatMap((line): CartLine[] => {
+            if (line.outside) return [{ item: outsideItemOf(line.outside.name, line.outside.kind), quantity: line.quantity, unitPrice: line.unitPrice, warranty: line.warranty ?? null, note: line.note, outside: { cost: line.outside.cost, kind: line.outside.kind } }];
+            const item = byId.get(line.itemId);
+            if (!item) return [];
+            const stock = item.trackStock === false ? Infinity : item.stockLevels
+              .filter((level) => !defaultBranchId || level.branchId === defaultBranchId)
+              .reduce((total, level) => total + level.quantity, 0);
+            if (item.trackSerial) {
+              const imeis = (line.imeis ?? []).slice(0, stock);
+              return [{ item, quantity: imeis.length, unitPrice: line.unitPrice, warranty: line.warranty ?? null, note: line.note, imeis, foc: line.foc, listPrice: line.listPrice }];
+            }
+            return [{ item, quantity: Math.min(line.quantity, stock), unitPrice: line.unitPrice, warranty: line.warranty ?? null, note: line.note, foc: line.foc, listPrice: line.listPrice }];
+          }).filter((line) => line.quantity > 0 || line.item.trackSerial || line.outside));
+          setDiscount(draft.discount);
+          setWalletId(draft.walletId);
+          setCustomerId(draft.customerId);
+          setPayMode(draft.payMode);
+          setPartialAmount(draft.partialAmount);
+          setCashReceived(draft.cashReceived);
+          setOnlineOrder(draft.onlineOrder ?? null);
+        } else if (raw) {
+          localStorage.removeItem(draftKey);
+        }
+      } catch {
+        localStorage.removeItem(draftKey);
+      }
+      setDraftReady(true);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [defaultBranchId, draftKey, draftReady, items]);
+
+  useEffect(() => {
+    if (!draftReady) return;
+    const draft: Draft = {
+      savedAt: Date.now(),
+      lines: cart.map((line) => ({ itemId: line.item.id, quantity: line.quantity, unitPrice: line.unitPrice, warranty: line.warranty, note: line.note, imeis: line.imeis, foc: line.foc, listPrice: line.listPrice, outside: line.outside ? { name: line.item.name, cost: line.outside.cost, kind: line.outside.kind } : undefined })),
+      discount, walletId, customerId, payMode, partialAmount, cashReceived, onlineOrder,
+    };
+    localStorage.setItem(draftKey, JSON.stringify(draft));
+  }, [cart, cashReceived, customerId, discount, draftKey, draftReady, onlineOrder, partialAmount, payMode, walletId]);
+
+  // Ready for a barcode scanner on a computer. On a phone the keyboard would pop up over
+  // the products every time the page opens, so the cursor waits for a tap there.
+  useEffect(() => {
+    if (window.matchMedia("(pointer: fine)").matches) searchRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "F2") {
+        event.preventDefault();
+        searchRef.current?.focus();
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && cart.length > 0) {
+        event.preventDefault();
+        setReviewOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [cart.length]);
+
+  // Each main category, with its sub-categories right after it. Picking the main one shows all of them.
+  const categories = useMemo(() => {
+    if (!items) return [];
+    return categoryChoices(items);
+  }, [items]);
+
+  const filtered = useMemo(() => {
+    if (!items) return [];
+    const needle = q.trim().toLowerCase();
+    // Nothing on the shelf, nothing to sell: items out of stock in this branch are left off
+    // the till. They still show under Items and Stock, where they can be restocked.
+    const inStock = (item: Item) => item.trackStock === false || item.stockLevels
+      .filter((level) => !defaultBranchId || level.branchId === defaultBranchId)
+      .reduce((total, level) => total + level.quantity, 0) > 0;
+    return items.filter((item) =>
+      inStock(item) &&
+      inCategoryChoice(item, category) &&
+      (!needle || matchesWords(needle, item.name, item.sku) || item.barcode?.toLowerCase().includes(needle))
+    );
+  }, [category, items, q, defaultBranchId]);
+
+  /** The tapped tile pops and the cart bar bounces. */
+  function showAdded(itemId: string) {
+    setFlashId(itemId);
+    setBump((n) => n + 1);
+    window.setTimeout(() => setFlashId((id) => (id === itemId ? null : id)), 700);
+  }
+
+  function stockOf(item: Item) {
+    if (item.trackStock === false) return Infinity;
+    return item.stockLevels
+      .filter((level) => !defaultBranchId || level.branchId === defaultBranchId)
+      .reduce((total, level) => total + level.quantity, 0);
+  }
+
+  function inCart(id: string) {
+    return cart.reduce((total, line) => line.item.id === id ? total + line.quantity : total, 0);
+  }
+
+  function addToCart(item: Item, imei?: string) {
+    if (item.trackSerial) {
+      addTrackedUnit(item, imei);
+      return;
+    }
+    if (inCart(item.id) >= stockOf(item)) {
+      push(`No more stock for ${item.name}`, "error");
+      return;
+    }
+    setCart((current) => {
+      const existing = current.find((line) => line.item.id === item.id);
+      if (existing) {
+        return current.map((line) => line.item.id === item.id ? { ...line, quantity: line.quantity + 1 } : line);
+      }
+      // The newest line goes on top, where the cashier is looking.
+      return [{
+        item,
+        quantity: 1,
+        unitPrice: Number(BigInt(item.sellingPrice)) / 100,
+        // A new or second-hand phone starts on the shop's first warranty choice for it.
+        warranty: warrantyOptionsFor(offered, phoneCondition(item))[0] ?? null,
+      }, ...current];
+    });
+    // Both tapping a product and scanning a barcode arrive here, so one beep covers both.
+    // The out-of-stock case above returns before this: it gets the error tone instead.
+    playBeep();
+    showAdded(item.id);
+  }
+
+  /** A tracked phone: its row is opened, and the IMEI added when one is given. */
+  function addTrackedUnit(item: Item, imei?: string) {
+    const code = imei?.replace(/[\s-]/g, "").toUpperCase();
+    const line = cart.find((l) => l.item.id === item.id);
+    const chosen = line?.imeis ?? [];
+    if (code && cart.some((l) => l.imeis?.includes(code))) {
+      push(`IMEI ${code} is already in the cart`, "error");
+      return;
+    }
+    if (code && chosen.length >= stockOf(item)) {
+      push(`No more stock for ${item.name}`, "error");
+      return;
+    }
+    if (!code && line) return; // already on the list; its picker is open
+    if (!code && stockOf(item) <= 0) {
+      push(`No more stock for ${item.name}`, "error");
+      return;
+    }
+    const imeis = code ? [...chosen, code] : chosen;
+    setCart((current) => line
+      ? current.map((l) => l.item.id === item.id ? { ...l, imeis, quantity: imeis.length } : l)
+      : [{
+          item, imeis, quantity: imeis.length,
+          unitPrice: Number(BigInt(item.sellingPrice)) / 100,
+          warranty: warrantyOptionsFor(offered, phoneCondition(item))[0] ?? null,
+        }, ...current]);
+    playBeep();
+    showAdded(item.id);
+  }
+
+  function removeImei(itemId: string, imei: string) {
+    setCart((current) => current.map((l) => {
+      if (l.item.id !== itemId) return l;
+      const imeis = (l.imeis ?? []).filter((x) => x !== imei);
+      return { ...l, imeis, quantity: imeis.length };
+    }));
+  }
+
+  function changeQuantity(itemId: string, quantity: number) {
+    const line = cart.find((entry) => entry.item.id === itemId);
+    if (!line) return;
+    if (quantity <= 0) {
+      setCart((current) => current.filter((entry) => entry.item.id !== itemId));
+      return;
+    }
+    setCart((current) => current.map((entry) =>
+      entry.item.id === itemId ? { ...entry, quantity: entry.outside ? quantity : Math.min(quantity, stockOf(entry.item)) } : entry
+    ));
+  }
+
+  /** Adds goods fetched from another shop: named, priced, at that shop's best price. */
+  function addOutside() {
+    if (!outsideForm) return;
+    const name = outsideForm.name.trim();
+    const quantity = Math.max(1, Math.round(readAmount(outsideForm.quantity)) || 1);
+    if (!name) return;
+    const item = outsideItemOf(name, outsideForm.kind);
+    setCart((current) => [{
+      item, quantity, unitPrice: readAmount(outsideForm.price),
+      warranty: warrantyOptionsFor(offered, phoneCondition(item))[0] ?? null,
+      outside: { cost: readAmount(outsideForm.cost), kind: outsideForm.kind },
+    }, ...current]);
+    setOutsideForm(null);
+    playBeep();
+  }
+
+  /** Put the item with this code in the cart. Shared by the three ways a code arrives:
+   *  typed, sent by a USB or Bluetooth scanner (they type and press Enter), or read by
+   *  the camera. */
+  function addByCode(code: string): boolean {
+    const needle = code.trim().toLowerCase();
+    if (!needle || !items) return false;
+    const exact = items.find(
+      (item) => item.sku.toLowerCase() === needle || item.barcode?.toLowerCase() === needle
+    );
+    if (!exact) {
+      const imei = code.replace(/[\s-]/g, "").toUpperCase();
+      for (const [itemId, list] of shelfImeis) {
+        if (!list.includes(imei)) continue;
+        const item = items.find((it) => it.id === itemId);
+        if (item) { addToCart(item, imei); return true; }
+      }
+      return false;
+    }
+    addToCart(exact);
+    return true;
+  }
+
+  /** A code that is not an item may be a repair voucher: its QR or its number. Found, it
+   *  opens the hand-back window; not found, the scan is reported as an unknown code. */
+  async function openRepairByCode(code: string): Promise<boolean> {
+    const text = code.trim();
+    if (!featureEnabled("repair") || !hasPerm("repair.view") || !(/\/track\//.test(text) || /^[A-Za-z]{1,8}[\s-]?\d{1,8}$/.test(text))) return false;
+    try {
+      const job = await api<HandBackJob>(`/api/v1/repairs/lookup?code=${encodeURIComponent(text)}`);
+      playBeep();
+      setHandBack(job);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function closeSaleComplete() {
+    setLastSale(null);
+    setReceipt(null);
+  }
+
+  /** A code that looks like a printed barcode (no spaces, 6 or more characters) and that
+   *  someone allowed to edit items scanned: offer to put it on an existing product. */
+  function offerBarcode(code: string): boolean {
+    const text = code.trim();
+    if (!hasPerm("item.manage") || !/^[A-Za-z0-9-]{6,40}$/.test(text)) return false;
+    setBarcodeSearch("");
+    setNewBarcode(text);
+    return true;
+  }
+
+  async function saveBarcode(item: Item) {
+    if (!newBarcode) return;
+    try {
+      await api(`/api/v1/items/${item.id}`, { method: "PATCH", body: { barcode: newBarcode } });
+      const updated = { ...item, barcode: newBarcode };
+      setItems((current) => current?.map((it) => (it.id === item.id ? updated : it)) ?? current);
+      setNewBarcode(null);
+      setQ("");
+      addToCart(updated);
+      push(`Barcode saved on ${item.name}`, "success");
+    } catch (e) {
+      push(e instanceof Error ? e.message : "Could not save the barcode", "error");
+    }
+  }
+
+  function scan(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.key !== "Enter") return;
+    if (addByCode(q)) {
+      event.preventDefault();
+      setQ("");
+      return;
+    }
+    const code = q;
+    void openRepairByCode(code).then((found) => {
+      if (found) setQ("");
+      else if (offerBarcode(code)) setQ("");
+    });
+  }
+
+  const subtotal = cart.reduce((total, line) => total + line.quantity * line.unitPrice, 0);
+  const disc = readAmount(discount);
+  const total = Math.max(0, subtotal - disc);
+  const paidAmount = payMode === "full" ? total : payMode === "credit" ? 0 : Math.min(total, readAmount(partialAmount));
+  const creditAmount = total - paidAmount;
+  const received = readAmount(cashReceived);
+  const change = payMode === "full" ? Math.max(0, received - total) : 0;
+  const split = splitOn && paidAmount > 0;
+  const part2 = split ? Math.min(readAmount(splitAmount), paidAmount) : 0;
+  const part1 = paidAmount - part2;
+  const splitOk = !split || (part2 > 0 && part1 > 0 && Boolean(wallet2Id) && wallet2Id !== walletId);
+  const missingImei = cart.find((l) => l.item.trackSerial && l.quantity < 1);
+  const outsideCost = cart.reduce((total, line) => total + (line.outside ? line.outside.cost * line.quantity : 0), 0);
+  const outsideOk = outsideCost <= 0 || (outsideMode === "PAID" ? Boolean(outsideWalletId) : outsideShop.trim().length > 0);
+  const canCheckout = cart.length > 0 && !missingImei && outsideOk && disc >= 0 && disc <= subtotal &&
+    (paidAmount === 0 || Boolean(walletId)) && splitOk &&
+    (creditAmount === 0 || Boolean(customerId)) &&
+    (payMode !== "full" || !cashReceived || received >= total);
+
+  function clearSale() {
+    setCart([]);
+    setDiscount("0");
+    setPartialAmount("");
+    setCashReceived("");
+    setPayMode("full");
+    setCustomerId("");
+    setSplitOn(false);
+    setWallet2Id("");
+    setSplitAmount("");
+    setOnlineOrder(null);
+    setOutsideShop("");
+    localStorage.removeItem(draftKey);
+  }
+
+  /** Adds a customer from the till without leaving the sale, and picks them. */
+  async function addCustomer() {
+    if (!newCustomer?.name.trim()) return;
+    setBusy(true);
+    try {
+      const c = await api<Contact>("/api/v1/customers", {
+        method: "POST",
+        body: { name: newCustomer.name.trim(), phone: newCustomer.phone.trim() || undefined, type: "CUSTOMER" },
+      });
+      setCustomers((list) => [...list, c].sort((a, b) => a.name.localeCompare(b.name)));
+      setCustomerId(c.id);
+      setNewCustomer(null);
+    } catch (e) {
+      push(e instanceof Error ? e.message : "Failed", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function checkout() {
+    if (!canCheckout) return;
+    setBusy(true);
+    try {
+      const body: Record<string, unknown> = {
+          branchId: defaultBranchId,
+          customerId: customerId || undefined,
+          lines: cart.map((line) => line.outside ? {
+            itemId: "",
+            outside: { name: line.item.name, cost: line.outside.cost.toString() },
+            quantity: line.quantity,
+            unitPrice: line.unitPrice.toString(),
+            warranty: line.warranty?.label,
+            warrantyDays: line.warranty?.days,
+            warrantyCondition: line.warranty ? phoneCondition(line.item) ?? undefined : undefined,
+            note: line.note?.trim() || undefined,
+          } : ({
+            itemId: line.item.id,
+            quantity: line.quantity,
+            unitPrice: line.unitPrice.toString(),
+            warranty: line.warranty?.label,
+            warrantyDays: line.warranty?.days,
+            warrantyCondition: line.warranty ? phoneCondition(line.item) ?? undefined : undefined,
+            note: [line.foc ? "FOC (gift)" : "", line.note?.trim() ?? ""].filter(Boolean).join(" · ") || undefined,
+            imeis: line.item.trackSerial ? line.imeis : undefined,
+          })),
+          discount: disc.toString(),
+          paidAmount: paidAmount.toString(),
+          walletId: paidAmount > 0 ? walletId : undefined,
+          payments: split
+            ? [{ walletId, amount: part1.toString() }, { walletId: wallet2Id, amount: part2.toString() }]
+            : undefined,
+          outsidePay: outsideCost > 0
+            ? outsideMode === "PAID" ? { walletId: outsideWalletId, supplierName: outsideShop.trim() || undefined } : { supplierName: outsideShop.trim() }
+            : undefined,
+          notes: onlineOrder ? `Online order ${onlineOrder.orderNo} · ${onlineOrder.customerName} ${onlineOrder.customerPhone}` : undefined,
+      };
+      // Captured before clearSale empties the cart, or there would be nothing to print.
+      const slip = (txnNo: string, at: Date): ReceiptData => ({
+        txnNo,
+        at: at.toISOString(),
+        shopName: me?.business?.name ?? "Mahar Mini POS",
+        shopLogo: me?.business?.logoUrl ?? undefined,
+        shopPhone: me?.business?.phone ?? undefined,
+        shopAddress: me?.business?.address ?? undefined,
+        currency: me?.business?.currency,
+        customerName: customers.find((c) => c.id === customerId)?.name,
+        cashierName: me?.user.name,
+        lines: cart.map((line) => ({
+          name: line.item.name,
+          quantity: line.quantity,
+          unitPrice: line.unitPrice,
+          warranty: line.warranty?.label,
+          warrantyUntil: line.warranty ? warrantyUntil(new Date(), line.warranty.days)?.toISOString() : undefined,
+          warrantyCondition: line.warranty ? phoneCondition(line.item) ?? undefined : undefined,
+          note: line.note?.trim() || undefined,
+          imeis: line.imeis?.length ? line.imeis : undefined,
+          foc: line.foc || undefined,
+        })),
+        subtotal,
+        discount: disc,
+        total,
+        paid: paidAmount,
+        change,
+        credit: creditAmount,
+      });
+
+      // One id for this sale, kept while the cart is unchanged: pressing Complete again after a
+      // reply lost on a weak connection, or keeping it on the device after one, can never
+      // record it twice.
+      const clientRef = (attemptRef.current ??= crypto.randomUUID());
+      const at = new Date();
+      body.clientRef = clientRef;
+      body.date = businessDateOf(at);
+
+      /** Keeps the sale on this device, to be sent later (offline or sync mode). */
+      const keepOnDevice = (): SaleResult & { slip: ReceiptData } => {
+        if (onlineOrder) throw new Error("An online order needs the internet to be completed");
+        if (!me) throw new Error("Sale failed");
+        const txnNo = `OFFLINE-${clientRef.slice(0, 6).toUpperCase()}`;
+        const kept = slip(txnNo, at);
+        try {
+          enqueueSale(me.user.id, {
+            clientRef, at: at.toISOString(),
+            body: { ...body, offline: { at: at.toISOString() } },
+            receipt: kept, total: Math.round(total * 100), status: "pending",
+          });
+        } catch {
+          throw new Error("This device has no room left to keep the sale. Free some space or connect to the internet.");
+        }
+        // Until it is sent, the till still counts what left the shelf: stock goes down here,
+        // and a phone sold by IMEI is not offered again.
+        const sold = new Map<string, number>();
+        for (const line of cart) if (!line.outside) sold.set(line.item.id, (sold.get(line.item.id) ?? 0) + line.quantity);
+        setItems((list) => list?.map((it) => sold.has(it.id)
+          ? { ...it, stockLevels: it.stockLevels.map((s) => s.branchId === defaultBranchId ? { ...s, quantity: s.quantity - sold.get(it.id)! } : s) }
+          : it) ?? list);
+        const soldImeis = new Set(cart.flatMap((line) => line.imeis ?? []));
+        if (soldImeis.size) setShelfImeis((map) => new Map([...map].map(([id, list]) => [id, list.filter((i) => !soldImeis.has(i))])));
+        // In minor units (pya), as the server answers.
+        return { id: "", txnNo, total: Math.round(total * 100).toString(), profit: "0", offline: true, slip: kept };
+      };
+
+      let sale: SaleResult & { slip: ReceiptData };
+      if (netMode === "offline") {
+        sale = keepOnDevice();
+      } else {
+        try {
+          // A sale waits at most this long on a weak connection before the till decides.
+          const sent = await api<SaleResult>("/api/v1/sales", { method: "POST", body, timeoutMs: 15_000 });
+          sale = { ...sent, slip: slip(sent.txnNo, new Date()) };
+        } catch (error) {
+          if (!isNetworkError(error)) throw error;
+          if (netMode !== "sync") throw new Error("No internet, or the connection is too slow: the sale is not confirmed. Press Complete sale again when connected; it will not be recorded twice.");
+          sale = keepOnDevice();
+        }
+      }
+      attemptRef.current = null;
+      // The online order this sale rang up is done; the sale stands even if this fails.
+      if (onlineOrder && !sale.offline) {
+        api(`/api/v1/online-shop/orders/${onlineOrder.id}`, { method: "PATCH", body: { status: "COMPLETED", saleId: sale.id } })
+          .catch((e) => push(e instanceof Error ? e.message : "Could not close the online order", "error"));
+      }
+      setReceipt(sale.slip);
+      setReviewOpen(false);
+      setLastSale(sale);
+      // A finished sale opens a modal rather than a toast, so it would otherwise be the
+      // one completion in the app that made no sound.
+      playSuccess();
+      clearSale();
+      if (!sale.offline) load();
+    } catch (error) {
+      push(error instanceof Error ? error.message : "Sale failed", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!items) return <Spinner />;
+
+  return (
+    <div className={cn("mx-auto max-w-7xl", cart.length > 0 && "pb-20 lg:pb-0")}>
+      <PageHeader title={<>Sales &amp; POS</>} />
+      <NetModeBar />
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-5">
+        {/* On a wide screen the items stay in view beside the cart, as tall as it, and the
+            grid scrolls inside: down to the bottom of the screen, never stopping short. */}
+        <div className="min-w-0 space-y-3 lg:sticky lg:top-3 lg:col-span-3 lg:self-start">
+          <div className="grid shrink-0 gap-2 sm:grid-cols-[1fr_12rem]">
+            <div className="relative">
+              <Search size={16} className="absolute left-3 top-3 text-gray-400" />
+              <input
+                ref={searchRef}
+                value={q}
+                onChange={(event) => setQ(event.target.value)}
+                onKeyDown={scan}
+                placeholder="Search or scan barcode..."
+                className="min-h-10 w-full rounded-lg border border-gray-300 bg-white py-2 pl-9 pr-3 text-sm dark:border-gray-700 dark:bg-gray-800"
+              />
+              {canScan && (
+                <button
+                  type="button"
+                  onClick={() => setScanning(true)}
+                  aria-label="Scan with the camera"
+                  title="Scan with the camera"
+                  className="absolute right-1.5 top-1.5 rounded-md p-1.5 text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-700"
+                >
+                  <Camera size={17} />
+                </button>
+              )}
+            </div>
+            <Select value={category} onChange={(event) => setCategory(event.target.value)}>
+              <option value="ALL">All categories</option>
+              {categories.map((name) => <option key={name} value={name}>{name}</option>)}
+            </Select>
+          </div>
+          <div className="grid max-h-[42dvh] grid-cols-2 content-start gap-2 overflow-y-auto sm:max-h-[55dvh] sm:grid-cols-3 lg:max-h-[calc(100dvh-8.5rem)] lg:grid-cols-2 xl:grid-cols-3">
+            {groupByModel(filtered).map((g) => {
+              // A model with variants is one tile; the variant is picked from it.
+              if (g.items.length > 1) {
+                const left = g.items.reduce((n, it) => n + Math.max(0, stockOf(it) - inCart(it.id)), 0);
+                const prices = g.items.map((it) => BigInt(it.sellingPrice));
+                const low = prices.reduce((a, b) => (b < a ? b : a));
+                const high = prices.reduce((a, b) => (b > a ? b : a));
+                return (
+                  <button
+                    key={g.key}
+                    onClick={() => setPicking(g)}
+                    disabled={left <= 0}
+                    title={g.items.map((it) => it.name).join("\n")}
+                    className={cn(
+                      "relative flex min-h-[5.5rem] flex-col justify-between gap-1.5 rounded-lg border border-blue-200 bg-blue-50/40 p-2.5 text-left shadow-sm transition hover:border-blue-400 dark:border-blue-900 dark:bg-blue-950/20",
+                      left <= 0 && "opacity-40"
+                    )}
+                  >
+                    <div className="flex items-start gap-2">
+                      <ProductKindIcon item={g.items[0]} size={15} className="mt-0.5 h-7 w-7 rounded-md" />
+                      <div className="min-w-0 flex-1">
+                        <div className="line-clamp-2 text-xs font-medium leading-[1.35] [overflow-wrap:anywhere]">{g.model}</div>
+                        <div className="text-[11px] text-blue-700 dark:text-blue-300">{`${g.items.length} variants`}</div>
+                      </div>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-sm font-bold tabular-nums text-blue-600">{low === high ? fmtMoney(low.toString(), cur) : `${fmtMoney(low.toString(), cur)}+`}</span>
+                      <span className={cn("shrink-0 text-[11px]", left <= 2 ? "font-medium text-amber-600" : "text-gray-500")}>
+                        {stockLabel(left)}
+                      </span>
+                    </div>
+                  </button>
+                );
+              }
+              const item = g.items[0];
+              const available = stockOf(item) - inCart(item.id);
+              const flashing = flashId === item.id;
+              return (
+                <button
+                  key={flashing ? `${item.id}-flash` : item.id}
+                  onClick={() => addToCart(item)}
+                  disabled={available <= 0}
+                  // Full name on hover / long-press; the tile itself shows two lines so a row
+                  // of parts with long compatibility lists stays the height of a short one.
+                  title={`${item.name}\n${item.sku}`}
+                  className={cn(
+                    "relative flex min-h-[5.5rem] flex-col justify-between gap-1.5 rounded-lg border border-gray-200 bg-white p-2.5 text-left shadow-sm transition hover:border-blue-400 dark:border-gray-800 dark:bg-gray-900",
+                    available <= 0 && "opacity-40",
+                    flashing && "animate-tile-pop border-green-500 ring-2 ring-green-400/60"
+                  )}
+                >
+                  {flashing && (
+                    <span className="animate-fade-check pointer-events-none absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-green-500 text-[11px] font-bold text-white">✓</span>
+                  )}
+
+                  <div className="flex items-start gap-2">
+                    <ProductKindIcon item={item} size={15} className="mt-0.5 h-7 w-7 rounded-md" />
+                    <div className="min-w-0 flex-1">
+                      <div className="line-clamp-2 text-xs font-medium leading-[1.35] [overflow-wrap:anywhere]">{item.name}</div>
+                      {conditionText(item) && <div className="truncate text-[10px] text-gray-500">{conditionText(item)}</div>}
+                    </div>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-sm font-bold tabular-nums text-blue-600">{fmtMoney(item.sellingPrice, cur)}</span>
+                    <span className={cn("shrink-0 text-[11px]", available <= 2 ? "font-medium text-amber-600" : "text-gray-500")}>
+                      {stockLabel(available)}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="min-w-0 space-y-3 lg:col-span-2">
+        <div id="pos-cart" className="scroll-mt-4" />
+        {/* Desktop: the cart is a panel the height of the screen. Lines and payment scroll
+            inside it, and the total with the Review button stays pinned at its foot, so the
+            cashier never scrolls the page to see what the sale comes to. Its height leaves
+            room for the top bar above it, or the button would start below the screen. */}
+        <div className="flex flex-col overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm dark:border-gray-800 dark:bg-gray-900 lg:sticky lg:top-3 lg:max-h-[calc(100dvh-4.5rem)]">
+          <div className="flex shrink-0 items-center justify-between border-b border-gray-100 px-3 py-2.5 dark:border-gray-800">
+            <h3 className="flex items-center gap-2 text-sm font-semibold">
+              <ShoppingCart size={16} className="text-blue-600" />Cart
+              {cart.length > 0 && <span className="rounded-full bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-700 dark:bg-blue-950 dark:text-blue-300">{cart.reduce((sum, line) => sum + line.quantity, 0)}</span>}
+            </h3>
+            <div className="flex items-center gap-3">
+              <button type="button" onClick={() => setOutsideForm({ name: "", quantity: "1", price: "", cost: "", kind: "" })} className="text-xs font-medium text-blue-600" title="Sell something fetched from another shop">
+                + Outside item
+              </button>
+              {cart.length > 0 && (
+                <button type="button" onClick={clearSale} className="text-xs font-medium text-red-600">Clear</button>
+              )}
+            </div>
+          </div>
+          {onlineOrder && (
+            <div className="flex shrink-0 items-center gap-2 border-b border-purple-100 bg-purple-50 px-3 py-1.5 text-xs text-purple-800 dark:border-purple-900 dark:bg-purple-950/40 dark:text-purple-200">
+              <span className="min-w-0 flex-1 truncate">Online order <b>{onlineOrder.orderNo}</b> · {onlineOrder.customerName} {onlineOrder.customerPhone}</span>
+              <button type="button" className="shrink-0 font-medium hover:underline" onClick={() => setOnlineOrder(null)}>Unlink</button>
+            </div>
+          )}
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2.5">
+          {cart.length === 0 ? (
+            <p className="py-6 text-center text-sm text-gray-400">Add items from the list</p>
+          ) : (
+            <div className="max-h-80 divide-y divide-gray-100 overflow-y-auto dark:divide-gray-800 lg:max-h-none lg:overflow-visible">
+              {/* Phone-model suggestions for the "which phone" box on a cover line. */}
+              <datalist id="pos-phone-models">{phoneModels.map((m) => <option key={m} value={m} />)}</datalist>
+              {cart.map((line) => (
+                <div key={line.item.id} className="space-y-1.5 py-2 text-sm first:pt-0">
+                  <div className="flex items-center gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium leading-tight" title={line.item.name}>{line.item.name}</div>
+                      {conditionText(line.item) && <div className="truncate text-[11px] text-gray-500">{conditionText(line.item)}</div>}
+                      <div className="text-[11px] tabular-nums text-gray-500">{line.foc ? "FOC" : `${line.unitPrice.toLocaleString()} × ${line.quantity}`}</div>
+                      {line.outside && <div className="text-[11px] text-amber-700 dark:text-amber-300"><span>Other shop</span> · <span>best price</span> {line.outside.cost.toLocaleString()}</div>}
+                    </div>
+                    {line.item.trackSerial ? (
+                      <span className="flex h-8 shrink-0 items-center rounded-md bg-blue-50 px-2 text-xs font-semibold tabular-nums text-blue-700 dark:bg-blue-950 dark:text-blue-300">
+                        {line.quantity} pc{line.quantity === 1 ? "" : "s"}
+                      </span>
+                    ) : (
+                      <div className="flex h-8 shrink-0 items-center overflow-hidden rounded-md border border-gray-300 dark:border-gray-700">
+                        <button type="button" onClick={() => changeQuantity(line.item.id, line.quantity - 1)} className="flex h-full w-8 items-center justify-center hover:bg-gray-50 dark:hover:bg-gray-800" aria-label="Decrease quantity"><Minus size={14} /></button>
+                        <span className="w-7 text-center text-sm font-semibold tabular-nums">{line.quantity}</span>
+                        <button type="button" onClick={() => changeQuantity(line.item.id, line.quantity + 1)} disabled={!line.outside && line.quantity >= stockOf(line.item)} className="flex h-full w-8 items-center justify-center hover:bg-gray-50 disabled:opacity-30 dark:hover:bg-gray-800" aria-label="Increase quantity"><Plus size={14} /></button>
+                      </div>
+                    )}
+                    <b className="w-24 shrink-0 text-right tabular-nums">{(line.unitPrice * line.quantity).toLocaleString()}</b>
+                    <button onClick={() => changeQuantity(line.item.id, 0)} className="-mr-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-gray-400 hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-950/40" aria-label={`Remove ${line.item.name}`}>
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2 text-xs">
+                    {line.foc ? (
+                      <span className="flex h-7 items-center font-medium text-pink-700 dark:text-pink-300">Free gift · 0 MMK</span>
+                    ) : (
+                      <label className="flex items-center gap-1.5 text-gray-500">
+                        Price
+                        <input
+                          aria-label={`Selling price for ${line.item.name}`}
+                          value={line.unitPrice.toLocaleString("en-US")}
+                          onChange={(event) => {
+                            const value = Math.max(0, readAmount(event.target.value));
+                            setCart((current) => current.map((entry) => entry.item.id === line.item.id ? { ...entry, unitPrice: value } : entry));
+                          }}
+                          inputMode="decimal"
+                          className="h-7 w-28 rounded-md border border-gray-300 bg-white px-2 text-right text-xs tabular-nums text-gray-900 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100"
+                        />
+                      </label>
+                    )}
+                    {/* Gifts are accessories (charger, case, glass); a line already marked keeps the box to undo it. */}
+                    {(line.foc || isAccessory(line.item)) && <label className={cn("ml-auto flex cursor-pointer items-center gap-1 text-[11px] font-medium", line.foc ? "text-pink-700 dark:text-pink-300" : "text-gray-400")} title="Free gift with the sale">
+                      <input
+                        type="checkbox"
+                        className="h-3 w-3"
+                        checked={Boolean(line.foc)}
+                        onChange={(e) => setCart((current) => current.map((entry) => entry.item.id !== line.item.id ? entry
+                          : e.target.checked
+                            ? { ...entry, foc: true, listPrice: entry.unitPrice, unitPrice: 0 }
+                            : { ...entry, foc: false, unitPrice: entry.listPrice ?? Number(BigInt(entry.item.sellingPrice)) / 100 }))}
+                      />
+                      FOC
+                    </label>}
+                  </div>
+                  {(() => {
+                    const condition = phoneCondition(line.item);
+                    const options = warrantyOptionsFor(offered, condition);
+                    if (options.length === 0) return null;
+                    return (
+                      <div className="space-y-1 rounded-md bg-green-50 px-2 py-1 text-xs dark:bg-green-900/20">
+                        <label className="flex items-center gap-2">
+                          <ShieldCheck size={15} className="shrink-0 text-green-600" />
+                          <span className="shrink-0 font-medium text-green-700 dark:text-green-300">
+                            {condition === "NEW" ? "New phone" : "Second-hand"}
+                          </span>
+                          <select
+                            aria-label={`Warranty for ${line.item.name}`}
+                            value={line.warranty?.label ?? ""}
+                            onChange={(e) => {
+                              const picked = options.find((o) => o.label === e.target.value) ?? null;
+                              setCart((current) => current.map((entry) => entry.item.id === line.item.id ? { ...entry, warranty: picked } : entry));
+                            }}
+                            className="min-h-8 min-w-0 flex-1 rounded-md border border-green-200 bg-white px-2 text-xs dark:border-green-800 dark:bg-gray-800"
+                          >
+                            {options.map((o) => <option key={o.label} value={o.label}>{o.label}</option>)}
+                          </select>
+                        </label>
+                        {/* Printed on the receipt and the warranty card. */}
+                        <input
+                          aria-label={`Note for ${line.item.name}`}
+                          value={line.note ?? ""}
+                          maxLength={200}
+                          placeholder="Note: IMEI, traded in with iPhone 8…"
+                          onChange={(e) => setCart((current) => current.map((entry) => entry.item.id === line.item.id ? { ...entry, note: e.target.value } : entry))}
+                          className="min-h-8 w-full rounded-md border border-green-200 bg-white px-2 text-xs dark:border-green-800 dark:bg-gray-800"
+                        />
+                      </div>
+                    );
+                  })()}
+                  {/* A cover is for a particular phone; the till asks which (optional), both for
+                      the receipt and a later "which model's covers sell best" report. */}
+                  {isCover(line.item) && (
+                    <input
+                      list="pos-phone-models"
+                      aria-label={`Which phone the ${line.item.name} is for`}
+                      value={line.note ?? ""}
+                      maxLength={200}
+                      placeholder="For which phone? (optional) — iPhone 15"
+                      onChange={(e) => setCart((current) => current.map((entry) => entry.item.id === line.item.id ? { ...entry, note: e.target.value } : entry))}
+                      className="min-h-8 w-full rounded-md border border-blue-200 bg-white px-2 text-xs dark:border-blue-800 dark:bg-gray-800"
+                    />
+                  )}
+                  {line.item.trackSerial && (() => {
+                    // The phones on the shelf for this model that are not already in the cart.
+                    const taken = new Set(cart.flatMap((l) => l.imeis ?? []));
+                    const free = (shelfImeis.get(line.item.id) ?? []).filter((i) => !taken.has(i));
+                    const typed = imeiInput[line.item.id] ?? "";
+                    const add = (value: string) => {
+                      if (!value.trim()) return;
+                      addTrackedUnit(line.item, value);
+                      setImeiInput((m) => ({ ...m, [line.item.id]: "" }));
+                    };
+                    return (
+                      <div className="space-y-1 rounded-md border border-blue-200 bg-blue-50/60 p-1.5 dark:border-blue-900 dark:bg-blue-950/30">
+                        <div className="flex flex-wrap gap-1.5">
+                          {(line.imeis ?? []).map((imei) => (
+                            <span key={imei} className="flex items-center gap-1 rounded-md bg-white px-2 py-1 font-mono text-xs shadow-sm dark:bg-gray-800">
+                              {imei}
+                              <button type="button" aria-label={`Remove ${imei}`} onClick={() => removeImei(line.item.id, imei)} className="text-gray-400 hover:text-red-600">×</button>
+                            </span>
+                          ))}
+                          {(line.imeis ?? []).length === 0 && <span className="text-xs font-medium text-red-600">Pick the IMEI of the phone being sold</span>}
+                        </div>
+                        <div className="flex gap-1.5">
+                          <input
+                            list={`imeis-${line.item.id}`}
+                            value={typed}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              // Choosing from the list fills the whole number: add it straight away.
+                              if (free.includes(v.trim().toUpperCase())) add(v);
+                              else setImeiInput((m) => ({ ...m, [line.item.id]: v }));
+                            }}
+                            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(typed); } }}
+                            placeholder={free.length ? `Pick or scan IMEI (${free.length} in stock)` : "Scan or type IMEI"}
+                            className="min-h-9 min-w-0 flex-1 rounded-md border border-blue-200 bg-white px-2 font-mono text-xs dark:border-blue-800 dark:bg-gray-800"
+                          />
+                          <datalist id={`imeis-${line.item.id}`}>
+                            {free.map((i) => <option key={i} value={i} />)}
+                          </datalist>
+                          <Button size="sm" variant="secondary" disabled={!typed.trim()} onClick={() => add(typed)}>Add</Button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {outsideCost > 0 && (
+            <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/60 p-2 text-sm dark:border-amber-900 dark:bg-amber-950/30">
+              <div className="flex justify-between text-xs">
+                <span className="font-medium">{"Other shop's money"}</span>
+                <b className="tabular-nums">{outsideCost.toLocaleString()} MMK</b>
+              </div>
+              <div className="flex gap-1 rounded-lg bg-white/70 p-1 text-xs dark:bg-gray-800">
+                {(["PAID", "OWE"] as const).map((mode) => (
+                  <button key={mode} type="button" onClick={() => { setOutsideMode(mode); if (mode === "PAID" && !outsideWalletId) setOutsideWalletId(walletId); }} className={cn("min-h-8 flex-1 rounded-md px-2 font-medium", outsideMode === mode ? "bg-white shadow dark:bg-gray-700" : "text-gray-500")}>
+                    {mode === "PAID" ? "Paid now" : "Owe them"}
+                  </button>
+                ))}
+              </div>
+              {outsideMode === "PAID" && (
+                <Select label="Paid out of" value={outsideWalletId} onChange={(event) => setOutsideWalletId(event.target.value)}>
+                  <option value="">Choose…</option>
+                  {wallets.filter((wallet) => wallet.currency === cur).map((wallet) => (
+                    <option key={wallet.id} value={wallet.id}>{wallet.name} ({fmtMoney(wallet.currentBalance)})</option>
+                  ))}
+                </Select>
+              )}
+              <Input label={outsideMode === "OWE" ? "Shop owed (Credit & Payable)" : "Shop name (optional)"} value={outsideShop} onChange={(event) => setOutsideShop(event.target.value)} />
+              <p className="text-[11px] text-gray-500">{"Profit on these = selling price − the other shop's price."}</p>
+            </div>
+          )}
+
+          <div className="space-y-2 border-t border-gray-100 pt-2.5 dark:border-gray-800">
+            <div className="flex items-end gap-2">
+              <div className="min-w-0 flex-1">
+                <Select label="Customer" value={customerId} onChange={(event) => setCustomerId(event.target.value)}>
+                  <option value="">Walk-in customer</option>
+                  {customers.map((customer) => <option key={customer.id} value={customer.id}>{customer.name}</option>)}
+                </Select>
+              </div>
+              {hasPerm("customer.manage") && (
+                <Button variant="secondary" className="shrink-0" onClick={() => setNewCustomer({ name: "", phone: "" })} aria-label="New customer">
+                  <Plus size={16} />
+                </Button>
+              )}
+            </div>
+            <div className="flex gap-1 rounded-lg bg-gray-100 p-1 text-[11px] dark:bg-gray-800 sm:text-xs">
+              {([
+                ["full", "Full", "bg-emerald-600 text-white"],
+                ["partial", "Partial", "bg-blue-600 text-white"],
+                ["credit", "Credit", "bg-amber-600 text-white"],
+              ] as const).map(([mode, label, on]) => (
+                <button key={mode} type="button" onClick={() => setPayMode(mode)} className={cn("min-h-9 min-w-0 flex-1 rounded-md px-1 py-1.5 font-semibold sm:px-2", payMode === mode ? `${on} shadow` : "text-gray-600 dark:text-gray-300")}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            {payMode === "partial" && <Input label="Amount received now" value={partialAmount} onChange={(event) => setPartialAmount(event.target.value)} inputMode="decimal" />}
+            {payMode === "full" && (
+              <>
+                <Input label="Cash received (optional)" value={cashReceived} onChange={(event) => setCashReceived(event.target.value)} inputMode="decimal" />
+                <div className="flex flex-wrap gap-1.5">
+                  {cashSuggestions(total).map((amount) => (
+                    <button key={amount} type="button" onClick={() => setCashReceived(amount.toString())} className="rounded-lg border border-gray-300 px-2 py-1 text-xs tabular-nums dark:border-gray-700">
+                      {amount.toLocaleString()}
+                    </button>
+                  ))}
+                </div>
+                {cashReceived && received < total && <p className="text-xs text-red-600">Cash received is less than the total.</p>}
+                {cashReceived && received >= total && <p className="text-sm font-semibold text-green-600">Change: {change.toLocaleString()} MMK</p>}
+              </>
+            )}
+            {paidAmount > 0 && (
+              <div>
+                <Select label={split ? "First wallet" : "Receive into wallet"} value={walletId} onChange={(event) => setWalletId(event.target.value)}>
+                  {wallets.filter((wallet) => wallet.currency === cur).map((wallet) => (
+                    <option key={wallet.id} value={wallet.id}>{wallet.name} ({fmtMoney(wallet.currentBalance)})</option>
+                  ))}
+                </Select>
+                {/* The chosen wallet, coloured, so the wrong account is spotted before saving. */}
+                {(() => { const w = wallets.find((x) => x.id === walletId); return w ? (
+                  <div className="mt-1 flex items-center gap-1.5 text-xs text-gray-600 dark:text-gray-300"><BrandChip name={w.name} logo={w.logoUrl} color={w.color} size="sm" /><span className="font-medium">{w.name}</span></div>
+                ) : null; })()}
+              </div>
+            )}
+            {paidAmount > 0 && !splitOn && (
+              <button type="button" className="text-xs font-medium text-blue-600 hover:underline" onClick={() => {
+                setSplitOn(true);
+                setWallet2Id(wallets.find((w) => w.currency === cur && w.id !== walletId)?.id ?? "");
+                setSplitAmount(String(Math.round(paidAmount / 2)));
+              }}>
+                Split into two wallets
+              </button>
+            )}
+            {split && (
+              <div className="space-y-2 rounded-lg border border-gray-200 p-2 dark:border-gray-700">
+                <div className="grid grid-cols-2 gap-2">
+                  <Select label="Second wallet" value={wallet2Id} onChange={(event) => setWallet2Id(event.target.value)}>
+                    <option value="">Choose…</option>
+                    {wallets.filter((wallet) => wallet.currency === cur && wallet.id !== walletId).map((wallet) => (
+                      <option key={wallet.id} value={wallet.id}>{wallet.name}</option>
+                    ))}
+                  </Select>
+                  <Input label="Amount" value={splitAmount} onChange={(event) => setSplitAmount(event.target.value)} inputMode="decimal" />
+                </div>
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-gray-500">First wallet gets <b className="tabular-nums text-gray-800 dark:text-gray-200">{part1.toLocaleString()}</b> MMK</span>
+                  <button type="button" className="font-medium text-gray-500 hover:text-red-600" onClick={() => setSplitOn(false)}>Remove split</button>
+                </div>
+                {!splitOk && <p className="text-xs text-red-600">Choose a second wallet and an amount less than {paidAmount.toLocaleString()}.</p>}
+              </div>
+            )}
+            {creditAmount > 0 && (
+              <p className={cn("text-xs", customerId ? "text-amber-600" : "text-red-600")}>
+                {customerId
+                  ? `${customers.find((c) => c.id === customerId)?.name ?? "The customer"} will owe ${creditAmount.toLocaleString()} MMK.`
+                  : `Choose a customer above. ${creditAmount.toLocaleString()} MMK will be owed.`}
+              </p>
+            )}
+          </div>
+
+          </div>
+
+          {/* Pinned foot: subtotal, discount, total and the button, always on screen. */}
+          <div className="shrink-0 space-y-2 border-t border-gray-200 bg-gray-50/80 px-3 py-2.5 dark:border-gray-800 dark:bg-gray-950/40">
+            <div className="flex items-center justify-between gap-2 text-xs text-gray-600 dark:text-gray-400">
+              <span>Subtotal <b className="tabular-nums text-gray-900 dark:text-gray-100">{subtotal.toLocaleString()}</b></span>
+              <label className="flex items-center gap-1.5">
+                Discount
+                <input value={discount} onChange={(event) => setDiscount(event.target.value)} className="h-7 w-24 rounded-md border border-gray-300 bg-white px-2 text-right text-xs tabular-nums text-gray-900 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100" inputMode="decimal" />
+              </label>
+            </div>
+            {disc > subtotal && <p className="text-xs text-red-600">Discount cannot exceed subtotal.</p>}
+            {missingImei && (
+              <p className="text-xs font-medium text-red-600">
+                <span>Pick the IMEI for</span> <span>{missingImei.item.name}</span>
+              </p>
+            )}
+            <div className="flex items-center gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[11px] font-medium uppercase tracking-wide text-gray-500">Total</div>
+                <div className="truncate text-xl font-bold tabular-nums text-blue-600">{total.toLocaleString()} <span className="text-xs font-semibold text-gray-500">MMK</span></div>
+              </div>
+              <Button className="min-h-11 shrink-0 px-5" disabled={busy || !canCheckout} onClick={() => setReviewOpen(true)}>
+                Review sale
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        </div>
+      </div>
+
+      <Modal open={Boolean(outsideForm)} onClose={() => setOutsideForm(null)} title="Outside item">
+        {outsideForm && (() => {
+          const price = readAmount(outsideForm.price);
+          const cost = readAmount(outsideForm.cost);
+          const qty = Math.max(1, Math.round(readAmount(outsideForm.quantity)) || 1);
+          return (
+            <div className="space-y-3">
+              <p className="text-xs text-gray-500">{"Not in stock here: fetched from another shop for this sale. Nothing comes off the shelf; the profit is the selling price less the other shop's best price."}</p>
+              <Input label="Item name" value={outsideForm.name} autoFocus onChange={(e) => setOutsideForm({ ...outsideForm, name: e.target.value })} />
+              {/* A phone gets the warranty picker in the cart, and its warranty card (phone shops only). */}
+              {phoneShop && <Select label="What is it?" value={outsideForm.kind} onChange={(e) => setOutsideForm({ ...outsideForm, kind: e.target.value as OutsideKind })}>
+                <option value="">Other item</option>
+                <option value="NEW">Phone — new (warranty card)</option>
+                <option value="SECOND">Phone — second-hand (warranty card)</option>
+              </Select>}
+              <div className="grid grid-cols-3 gap-2">
+                <Input label="Qty" value={outsideForm.quantity} inputMode="numeric" onChange={(e) => setOutsideForm({ ...outsideForm, quantity: e.target.value })} />
+                <Input label="Selling price" value={outsideForm.price} inputMode="decimal" onChange={(e) => setOutsideForm({ ...outsideForm, price: e.target.value })} />
+                <Input label="Best price (other shop)" value={outsideForm.cost} inputMode="decimal" onChange={(e) => setOutsideForm({ ...outsideForm, cost: e.target.value })} />
+              </div>
+              {price > 0 && (
+                <div className={cn("flex justify-between text-sm", price - cost < 0 ? "text-red-600" : "text-green-600")}>
+                  <span>Profit</span><b className="tabular-nums">{((price - cost) * qty).toLocaleString()} MMK</b>
+                </div>
+              )}
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={() => setOutsideForm(null)}>Cancel</Button>
+                <Button onClick={addOutside} disabled={!outsideForm.name.trim() || price <= 0 || cost < 0}>Add to cart</Button>
+              </div>
+            </div>
+          );
+        })()}
+      </Modal>
+
+      <Modal open={Boolean(newCustomer)} onClose={() => setNewCustomer(null)} title="New customer">
+        {newCustomer && (
+          <div className="space-y-3">
+            <Input label="Name" value={newCustomer.name} autoFocus onChange={(e) => setNewCustomer({ ...newCustomer, name: e.target.value })} />
+            <Input label="Phone" value={newCustomer.phone} inputMode="tel" onChange={(e) => setNewCustomer({ ...newCustomer, phone: e.target.value })} />
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setNewCustomer(null)}>Cancel</Button>
+              <Button onClick={addCustomer} disabled={busy || !newCustomer.name.trim()}>Add</Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      <Modal open={Boolean(picking)} onClose={() => setPicking(null)} title={picking?.model ?? ""}>
+        {picking && (
+          <div className="divide-y divide-gray-100 dark:divide-gray-800">
+            {picking.items.map((it) => {
+              const left = stockOf(it) - inCart(it.id);
+              return (
+                <button
+                  key={it.id}
+                  type="button"
+                  disabled={left <= 0}
+                  onClick={() => { addToCart(it); setPicking(null); }}
+                  className="flex w-full items-center gap-3 px-1 py-2.5 text-left hover:bg-gray-50 disabled:opacity-40 dark:hover:bg-gray-800"
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium">{variantLabel(it)}</span>
+                    <span className="block truncate text-[11px] text-gray-500">{it.sku}</span>
+                  </span>
+                  <span className={cn("shrink-0 text-xs", left <= 2 ? "font-medium text-amber-600" : "text-gray-500")}>{stockLabel(left)}</span>
+                  <b className="w-24 shrink-0 text-right text-sm tabular-nums text-blue-600">{fmtMoney(it.sellingPrice)}</b>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </Modal>
+
+      <Modal open={reviewOpen} onClose={() => setReviewOpen(false)} title="Review sale">
+        <div className="space-y-4">
+          <div className="max-h-52 space-y-2 overflow-y-auto text-sm">
+            {cart.map((line) => (
+              <div key={line.item.id} className="flex justify-between gap-3">
+                <span className="min-w-0 truncate">{line.item.name} × {line.quantity}</span>
+                <b className="shrink-0 tabular-nums">{(line.unitPrice * line.quantity).toLocaleString()} MMK</b>
+              </div>
+            ))}
+          </div>
+          <div className="space-y-1 border-t border-gray-200 pt-3 text-sm dark:border-gray-700">
+            <div className="flex justify-between"><span>Total</span><b>{total.toLocaleString()} MMK</b></div>
+            <div className="flex justify-between"><span>Received</span><b>{paidAmount.toLocaleString()} MMK</b></div>
+            {split && (
+              <div className="space-y-0.5 pl-3 text-xs text-gray-500">
+                <div className="flex justify-between"><span>{wallets.find((w) => w.id === walletId)?.name}</span><span className="tabular-nums">{part1.toLocaleString()}</span></div>
+                <div className="flex justify-between"><span>{wallets.find((w) => w.id === wallet2Id)?.name}</span><span className="tabular-nums">{part2.toLocaleString()}</span></div>
+              </div>
+            )}
+            <div className="flex justify-between"><span>Customer</span><b>{customers.find((c) => c.id === customerId)?.name ?? "Walk-in customer"}</b></div>
+            {creditAmount > 0 && <div className="flex justify-between text-amber-600"><span>Customer owes</span><b>{creditAmount.toLocaleString()} MMK</b></div>}
+            {outsideCost > 0 && (
+              <div className="flex justify-between text-amber-700 dark:text-amber-300">
+                <span>{outsideMode === "PAID" ? `Paid to other shop (${wallets.find((w) => w.id === outsideWalletId)?.name ?? ""})` : `Owed to ${outsideShop.trim()}`}</span>
+                <b>{outsideCost.toLocaleString()} MMK</b>
+              </div>
+            )}
+            {change > 0 && <div className="flex justify-between text-green-600"><span>Change</span><b>{change.toLocaleString()} MMK</b></div>}
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Button variant="secondary" disabled={busy} onClick={() => setReviewOpen(false)}>Back</Button>
+            <Button disabled={busy} onClick={checkout}>{busy ? "Processing..." : "Complete sale"}</Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Closing this clears the slip too. It is kept in the document for the print
+          stylesheet to find, so leaving it behind would mean a later print of any other
+          page quietly produced the last customer's receipt. */}
+      <Modal open={Boolean(lastSale)} onClose={closeSaleComplete} title="Sale complete">
+        {lastSale && (
+          <div className="space-y-4 text-center">
+            <CheckCircle2 className="mx-auto text-green-600" size={48} />
+            <div>
+              <p className="font-mono text-lg font-bold">{lastSale.txnNo}</p>
+              <p className="mt-1 text-2xl font-bold text-blue-600">{fmtMoney(lastSale.total)} MMK</p>
+            </div>
+            {lastSale.offline && (
+              <p className="rounded-md bg-amber-50 p-2 text-sm text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                {"Saved on this device. It is recorded in the shop's books when it is sent (Sync)."}
+              </p>
+            )}
+            <div className="grid grid-cols-2 gap-2">
+              <Button variant="secondary" onClick={() => receipt && printSaleReceipt(receipt)} disabled={!receipt}>
+                <Printer size={16} className="mr-1 inline" />Print slip
+              </Button>
+              <Button onClick={() => { closeSaleComplete(); searchRef.current?.focus(); }}>New sale</Button>
+            </div>
+            {receipt && warrantyLines(receipt).length > 0 && (
+              <Button variant="secondary" className="w-full" onClick={() => setCardFor(receipt)}>
+                <ShieldCheck size={16} className="mr-1 inline text-green-600" />Warranty card
+              </Button>
+            )}
+          </div>
+        )}
+      </Modal>
+      <WarrantyCardDialog receipt={cardFor} onClose={() => setCardFor(null)} />
+      <Modal open={Boolean(newBarcode)} onClose={() => setNewBarcode(null)} title="New barcode">
+        {newBarcode && (() => {
+          const needle = barcodeSearch.trim().toLowerCase();
+          const matches = (items ?? [])
+            .filter((it) => !needle || matchesWords(needle, it.name, it.sku))
+            .slice(0, 30);
+          return (
+            <div className="space-y-3">
+              <p className="text-sm text-gray-600 dark:text-gray-300">
+                <span>{"No item has this barcode yet:"}</span> <b className="font-mono">{newBarcode}</b>
+              </p>
+              <p className="text-xs text-gray-500">{"Pick the product it belongs to. It is saved on that item, so the next scan finds it."}</p>
+              <Input label="Find the item" value={barcodeSearch} autoFocus onChange={(e) => setBarcodeSearch(e.target.value)} />
+              <ul className="max-h-72 divide-y divide-gray-100 overflow-y-auto rounded-md border border-gray-200 dark:divide-gray-800 dark:border-gray-800">
+                {matches.map((it) => (
+                  <li key={it.id}>
+                    <button type="button" onClick={() => void saveBarcode(it)} className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm hover:bg-blue-50 dark:hover:bg-gray-800">
+                      <span className="min-w-0 truncate">{it.name}</span>
+                      {it.barcode && <span className="shrink-0 font-mono text-[11px] text-amber-600">{`replaces ${it.barcode}`}</span>}
+                    </button>
+                  </li>
+                ))}
+                {matches.length === 0 && <li className="px-3 py-4 text-center text-sm text-gray-500">{"No item found"}</li>}
+              </ul>
+              <div className="flex justify-end">
+                <Button variant="secondary" onClick={() => setNewBarcode(null)}>Cancel</Button>
+              </div>
+            </div>
+          );
+        })()}
+      </Modal>
+      {/* The camera stays open across scans: a basket is many items, and closing it after
+          each one would mean re-opening it for every single line. */}
+      <BarcodeScannerModal
+        open={scanning}
+        onClose={() => setScanning(false)}
+        title="Scan items into the sale"
+        onScan={(code) => {
+          if (!addByCode(code)) {
+            void openRepairByCode(code).then((found) => {
+              if (found) setScanning(false);
+              else if (offerBarcode(code)) setScanning(false);
+              else push(`No item with code ${code}`, "error");
+            });
+          }
+          return true;
+        }}
+      />
+      {handBack && <RepairHandBack job={handBack} wallets={wallets} onClose={() => setHandBack(null)} />}
+      {receipt && <SaleReceipt data={receipt} />}
+      {/* Phones: the cart is below the products, so a bar above the bottom menu says what is
+          in it and takes the cashier there. It bounces each time something is added. */}
+      {cart.length > 0 && (
+        <button
+          type="button"
+          onClick={() => document.getElementById("pos-cart")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+          className="no-print fixed inset-x-3 bottom-[calc(3.75rem+env(safe-area-inset-bottom))] z-30 flex items-center gap-3 rounded-xl bg-blue-600 px-4 py-3 text-white shadow-lg lg:hidden"
+        >
+          <span key={bump} className="animate-cart-bump relative">
+            <ShoppingCart size={22} />
+            <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full bg-amber-400 px-1 text-[11px] font-bold text-white">
+              {cart.reduce((sum, line) => sum + line.quantity, 0)}
+            </span>
+          </span>
+          <span className="min-w-0 flex-1 text-left">
+            <span className="block text-[11px] opacity-80">Cart</span>
+            <span className="block truncate text-base font-bold tabular-nums">{total.toLocaleString()} MMK</span>
+          </span>
+          <span className="rounded-lg bg-white/20 px-3 py-1.5 text-sm font-semibold">View cart ↓</span>
+        </button>
+      )}
+    </div>
+  );
+}
